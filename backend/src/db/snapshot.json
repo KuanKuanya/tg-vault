@@ -1,6 +1,6 @@
 {
   "baselineChecksum": "9e7cc7ee2f07f9563d0bb8bdcfdd54719c0b9c203bf9023fd2c88ff1d15235c1",
-  "schemaChecksum": "b4c51506e67fcb3502229433d675effe714c8eb84229972a0bfaa3e4418afb16",
+  "schemaChecksum": "b7c21691cf248313f164d05e0b3ddcff768f6d7519997cb589f1164787c7a04b",
   "migrations": [
     {
       "version": "2026082901",
@@ -96,6 +96,106 @@
       "version": "2026110701",
       "name": "mcp_upload_transport",
       "checksum": "07cd008ded219da46c55ebc2de907da2c0eb81ffaa424fd2a926ad2077e42270"
+    },
+    {
+      "version": "2026112401",
+      "name": "telegram_image_quality",
+      "checksum": "d8fce5027a3fa8cbdfab4360043f9c5778c551ba81d525ce0dd1a4d0f752d1bb"
+    },
+    {
+      "version": "2026112601",
+      "name": "resource_collection",
+      "checksum": "002feb4cc7366e657f4cf7100e9883e48ead7c698ff07eb5d1993f9621a01f09"
+    },
+    {
+      "version": "2026112602",
+      "name": "telegram_resource_subscription",
+      "checksum": "efc15fe92ca17e0841a84fa6f58e8e4a3452e7d69b8766db5940fffbdb73b4e8"
+    },
+    {
+      "version": "2026112603",
+      "name": "resource_category_backfill",
+      "checksum": "9b3c6a2cbea5d765a89450d05f7926dd1bb6e3d976a0ead6412e71230ea3ca8f"
+    },
+    {
+      "version": "2026112604",
+      "name": "telegram_resource_classification_refinement",
+      "checksum": "eefaf9d91ce1adc0048624d6b958ac6bdd0de30fc15a3a1d62a0a74f16a3e7c9"
+    },
+    {
+      "version": "2026112605",
+      "name": "telegram_resource_classification_followup",
+      "checksum": "6dfa68e7744fd0cfc7197109a0bac945f716096c4e61f07ff3ad8c850b4307c9"
+    },
+    {
+      "version": "2026112606",
+      "name": "telegram_resource_classification_ambiguous_titles",
+      "checksum": "4a96ecdafe5aa7cd5590296590b1465ae83edb1eb553d720e373c2e72f0ea706"
+    },
+    {
+      "version": "2026112607",
+      "name": "telegram_resource_classification_year_titles",
+      "checksum": "86552e663339441d327cd876d6905f3f79451f51ab31652b07fd0538a685d4a0"
+    },
+    {
+      "version": "2026112608",
+      "name": "telegram_resource_title_only_reclassification",
+      "checksum": "ed412beb976afa7459ce902e1f2c96cc581fa595c9f94e2e7f18d0c954710242"
+    },
+    {
+      "version": "2026112609",
+      "name": "telegram_resource_classification_keyword_followup",
+      "checksum": "a758069ee45a94e3e47aabe0291065448ec3c6a1aa0fe016183b9cec637a5cc5"
+    },
+    {
+      "version": "2026121401",
+      "name": "resource_distribution",
+      "checksum": "d64a64076fe2f7ee1b03a90afa8bcb2f7078d89c1686b3f9d2cf50354491cc03"
+    },
+    {
+      "version": "2026121402",
+      "name": "resource_ad_scan",
+      "checksum": "a22f100ca5f4d6b41fa6de0b43ef95fa32cf143778578ea741d54f083f495ce7"
+    },
+    {
+      "version": "2026121403",
+      "name": "resource_ad_insertion_plan",
+      "checksum": "ee407380a413ea8388bdeb29fa9e0426c714410b294e5d9ea9c1333bbbaa1918"
+    },
+    {
+      "version": "2026121404",
+      "name": "halo_publish_outbox",
+      "checksum": "c9b16ea09ea80d7d26f1e279a898f900b1aa01f559981bb46c33ca48986f1ef3"
+    },
+    {
+      "version": "2026121405",
+      "name": "resource_insertion_paths",
+      "checksum": "56d0bc34a5b5892f0390271213a947a2fd3a9e3729f8aab8d4888775cb2cfce8"
+    },
+    {
+      "version": "2026121501",
+      "name": "resource_ingest_fingerprint",
+      "checksum": "d5b8b4ebbffa10a61e7a3802db172ca415fa5c89cb8f60cb5c86b166665a28f9"
+    },
+    {
+      "version": "2026121502",
+      "name": "halo_publish_requested_at",
+      "checksum": "662cc8bc50cd16b363de1a54ecb227127b2d6c83de48a2bbff623126ddc2ff6f"
+    },
+    {
+      "version": "2026121503",
+      "name": "distribution_files",
+      "checksum": "4357c3994b9299eabd22ca08f6da262cb71ec4cbbb7aea3d6da921bc2aafe51e"
+    },
+    {
+      "version": "2026121504",
+      "name": "distribution_schedule",
+      "checksum": "a4865e3812977935638f6dc93693992b76a3243405e6f05462f5b3aa372dcebf"
+    },
+    {
+      "version": "2026121505",
+      "name": "manual_shares",
+      "checksum": "cf73f5bd9f2df0a9f63c4583dbda9bf39233141468a490424db92eb14d60b60c"
     }
   ]
 }

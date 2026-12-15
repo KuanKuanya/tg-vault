@@ -171,7 +171,7 @@ async function queryFilesPage(rawOptions: Record<string, unknown>, storage?: str
 
 function shouldReturnPagedEnvelope(req: Request): boolean {
     return req.query.page === 'cursor' || req.query.cursor !== undefined || req.query.limit !== undefined
-        || ['q', 'type', 'folder', 'favorite', 'sort', 'direction'].some(key => req.query[key] !== undefined);
+        || ['q', 'type', 'folder', 'favorite', 'quality', 'sort', 'direction'].some(key => req.query[key] !== undefined);
 }
 
 // 获取文件列表（所有过滤/排序在服务端全局执行）

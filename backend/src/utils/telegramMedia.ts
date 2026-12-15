@@ -5,6 +5,21 @@ export interface TelegramFileInfo {
     fileName: string;
     mimeType: string;
     generatedName: boolean;
+    width?: number | null;
+    height?: number | null;
+}
+
+function imageDimensions(media: any): { width: number | null; height: number | null } {
+    const inner = media?.photo || media;
+    const sizes = Array.isArray(inner?.sizes) ? inner.sizes : [];
+    const photoSize = sizes
+        .filter((size: any) => Number.isFinite(Number(size?.w)) && Number.isFinite(Number(size?.h)))
+        .sort((left: any, right: any) => Number(right.w) * Number(right.h) - Number(left.w) * Number(left.h))[0];
+    if (photoSize) return { width: Number(photoSize.w), height: Number(photoSize.h) };
+    const document = media?.document || media;
+    const imageSize = document?.attributes?.find((attribute: any) => attribute.className === 'DocumentAttributeImageSize');
+    return imageSize && Number.isFinite(Number(imageSize.w)) && Number.isFinite(Number(imageSize.h))
+        ? { width: Number(imageSize.w), height: Number(imageSize.h) } : { width: null, height: null };
 }
 
 export function getDownloadableMedia(message: Api.Message): any | null {
@@ -57,6 +72,8 @@ export function extractFileInfo(message: Api.Message): TelegramFileInfo | null {
     let fileName = 'unknown';
     let mimeType = 'application/octet-stream';
     let generatedName = false;
+    let width: number | null = null;
+    let height: number | null = null;
 
     try {
         if (message.document) {
@@ -65,6 +82,7 @@ export function extractFileInfo(message: Api.Message): TelegramFileInfo | null {
             generatedName = !fileNameAttr?.fileName;
             fileName = fileNameAttr?.fileName || `file_${message.id}`;
             mimeType = doc.mimeType || getMimeTypeFromFilename(fileName);
+            ({ width, height } = imageDimensions(doc));
 
             if (isGeneratedTelegramName(fileName, message.id)) {
                 const videoAttr = doc.attributes?.find((a: any) => a.className === 'DocumentAttributeVideo');
@@ -76,6 +94,7 @@ export function extractFileInfo(message: Api.Message): TelegramFileInfo | null {
             generatedName = true;
             fileName = `image_${message.id}.jpg`;
             mimeType = 'image/jpeg';
+            ({ width, height } = imageDimensions(message.photo));
         } else if (message.video) {
             const video = message.video as Api.Document;
             const fileNameAttr = video.attributes?.find((a: any) => a.className === 'DocumentAttributeFilename') as any;
@@ -108,10 +127,12 @@ export function extractFileInfo(message: Api.Message): TelegramFileInfo | null {
                     generatedName = !documentFileName;
                     fileName = documentFileName || `file_${message.id}`;
                     mimeType = document.mimeType || getMimeTypeFromFilename(fileName);
+                ({ width, height } = imageDimensions(document));
                 } else if (photo?.className === 'Photo' || photo?.sizes) {
                     generatedName = true;
                     fileName = `image_${message.id}.jpg`;
                     mimeType = 'image/jpeg';
+                ({ width, height } = imageDimensions(photo));
                 } else {
                     return null;
                 }
@@ -122,5 +143,5 @@ export function extractFileInfo(message: Api.Message): TelegramFileInfo | null {
         return null;
     }
 
-    return { fileName: sanitizeFilename(fileName), mimeType, generatedName };
+    return { fileName: sanitizeFilename(fileName), mimeType, generatedName, width, height };
 }

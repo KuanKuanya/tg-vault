@@ -33,12 +33,16 @@ const subscriptionFields = {
     adFilterMode: z.enum(['off', 'conservative', 'aggressive']),
     fileFilterMode: z.enum(['all', 'include', 'exclude']),
     fileFilterTypes: z.array(z.enum(TELEGRAM_BATCH_FILE_TYPES)).max(TELEGRAM_BATCH_FILE_TYPES.length),
+    imageMinWidth: z.number().int().min(1).max(100000).nullable(),
+    imageMinHeight: z.number().int().min(1).max(100000).nullable(),
 };
 const subscriptionConfig = {
     folder: subscriptionFields.folder.default(null),
     adFilterMode: subscriptionFields.adFilterMode.default('off'),
     fileFilterMode: subscriptionFields.fileFilterMode.default('all'),
     fileFilterTypes: subscriptionFields.fileFilterTypes.default([]),
+    imageMinWidth: subscriptionFields.imageMinWidth.default(null),
+    imageMinHeight: subscriptionFields.imageMinHeight.default(null),
 };
 const expectedVersion = z.string().regex(/^[a-f0-9]{64}$/).optional()
     .describe('Optional version from subscriptions_get/list. Rejects a concurrent configuration change; background scan progress does not change this version.');
@@ -62,7 +66,7 @@ export function analyzeTaskFailure(error: unknown): { code: string; suggestedAct
 
 function subscriptionConfiguration(row: Record<string, any>) {
     return { folder: row.folder_override, adFilterMode: row.ad_filter_mode,
-        fileFilterMode: row.file_filter_mode, fileFilterTypes: row.file_filter_types };
+        fileFilterMode: row.file_filter_mode, fileFilterTypes: row.file_filter_types, imageMinWidth: row.image_min_width, imageMinHeight: row.image_min_height };
 }
 
 function subscriptionVersion(row: Record<string, any>) {
@@ -74,7 +78,7 @@ function subscriptionView(row: Record<string, any>) {
     return {
         id: row.id, userId: String(row.user_id), source: row.source, title: row.title, enabled: row.enabled,
         storageAccountId: row.target_account_id || 'local', provider: row.target_provider, folder: row.folder_override,
-        adFilterMode: row.ad_filter_mode, fileFilterMode: row.file_filter_mode, fileFilterTypes: row.file_filter_types,
+        adFilterMode: row.ad_filter_mode, fileFilterMode: row.file_filter_mode, fileFilterTypes: row.file_filter_types, imageMinWidth: row.image_min_width, imageMinHeight: row.image_min_height,
         lastMessageId: row.last_message_id, lastScanAt: row.last_scan_at, lastSuccessAt: row.last_success_at,
         nextScanAt: row.next_scan_at, failure: analyzeTaskFailure(row.last_error),
         lastResult: row.last_result ? { status: row.last_result.status, found: row.last_result.found,
@@ -123,13 +127,13 @@ async function updateSubscription(context: McpContext, input: Record<string, any
             .filter(key => input[key] !== undefined).map(key => [key, input[key]]));
         const next = configuration(context, replace ? supplied : { ...previous, ...supplied });
         const afterConfiguration = { folder: next.folderOverride, adFilterMode: next.adFilterMode,
-            fileFilterMode: next.fileFilterMode, fileFilterTypes: next.fileFilterTypes };
+            fileFilterMode: next.fileFilterMode, fileFilterTypes: next.fileFilterTypes, imageMinWidth: next.imageMinWidth, imageMinHeight: next.imageMinHeight };
         const changedFields = (Object.keys(previous) as Array<keyof typeof previous>)
             .filter(key => JSON.stringify(previous[key]) !== JSON.stringify(afterConfiguration[key]));
         if (!changedFields.length) return { changed: false, changedFields, before, after: before, subscription: before };
         const result = await client.query(`UPDATE telegram_channel_subscriptions
-            SET folder_override=$2, ad_filter_mode=$3, file_filter_mode=$4, file_filter_types=$5::text[], updated_at=NOW()
-            WHERE id=$1 RETURNING *`, [input.subscriptionId, next.folderOverride, next.adFilterMode, next.fileFilterMode, next.fileFilterTypes]);
+            SET folder_override=$2, ad_filter_mode=$3, file_filter_mode=$4, file_filter_types=$5::text[], image_min_width=$6, image_min_height=$7, updated_at=NOW()
+            WHERE id=$1 RETURNING *`, [input.subscriptionId, next.folderOverride, next.adFilterMode, next.fileFilterMode, next.fileFilterTypes, next.imageMinWidth, next.imageMinHeight]);
         const after = subscriptionView(result.rows[0]);
         return { changed: true, changedFields, before, after, subscription: after };
     });

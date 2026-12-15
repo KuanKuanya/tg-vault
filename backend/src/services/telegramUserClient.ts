@@ -15,6 +15,7 @@ import {
 } from './telegramUserClientPool.js';
 import { initializeTelegramMultiAccountRuntime } from './telegramMultiAccountRuntime.js';
 import { ownUserTransport } from './telegramUserTransport.js';
+import { getTelegramProxy } from './telegramProxy.js';
 import { TelegramUserWorkerClient } from './telegramUserWorkerClient.js';
 
 export const TELEGRAM_USER_SESSION_SETTING = 'telegram_user_session';
@@ -57,6 +58,7 @@ export async function migrateLegacyTelegramUserSession(): Promise<string> {
 function makeClient(session: string, credentials: { apiId: number; apiHash: string }): TelegramClient {
     if (session) return new TelegramUserWorkerClient(session, credentials, 'legacy');
     return ownUserTransport(new TelegramClient(new StringSession(session), credentials.apiId, credentials.apiHash, {
+        proxy: getTelegramProxy(),
         connectionRetries: 1,
         retryDelay: 0,
         useWSS: false,

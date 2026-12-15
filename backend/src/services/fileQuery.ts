@@ -1,6 +1,7 @@
 export type FileQuerySort = 'date' | 'name';
 export type FileQueryDirection = 'asc' | 'desc';
 export type FileQueryScope = { kind: 'local' } | { kind: 'account'; accountId: string };
+export type FileQueryQuality = 'all' | 'low' | 'high';
 
 // Keep PostgreSQL microseconds for cursors and MCP timestamps without changing
 // the Date columns consumed by the web UI and file version checks.
@@ -18,6 +19,7 @@ export interface NormalizedFileQuery {
     type: 'image' | 'video' | 'audio' | 'document' | 'other' | 'media' | null;
     folder: string | null | undefined;
     favorite: boolean | null;
+    quality: FileQueryQuality;
     after: string | null;
     before: string | null;
     sort: FileQuerySort;
@@ -83,6 +85,9 @@ export function normalizeFileQuery(input: Record<string, unknown>): NormalizedFi
         favorite = rawFavorite === 'true';
     }
 
+    const rawQuality = single(input.quality) || 'all';
+    if (rawQuality !== 'all' && rawQuality !== 'low' && rawQuality !== 'high') throw new Error('invalid quality');
+
     const rawSort = single(input.sort) || 'date';
     if (!SORTS.has(rawSort)) throw new Error('invalid sort');
     const rawDirection = single(input.direction) || 'desc';
@@ -100,6 +105,7 @@ export function normalizeFileQuery(input: Record<string, unknown>): NormalizedFi
         type: rawType as NormalizedFileQuery['type'],
         folder,
         favorite,
+        quality: rawQuality,
         after: normalizeDateBound(input.after, 'after'),
         before: normalizeDateBound(input.before, 'before'),
         sort: rawSort as FileQuerySort,
@@ -172,6 +178,11 @@ function addFilters(options: NormalizedFileQuery, where: string[], params: unkno
     if (options.favorite !== null) {
         params.push(options.favorite);
         where.push(`${prefix}is_favorite = $${params.length}`);
+    }
+    if (options.quality === 'low') {
+        where.push(`${prefix}type = 'image' AND (${prefix}width IS NULL OR ${prefix}height IS NULL OR ${prefix}width < 1280 OR ${prefix}height < 720)`);
+    } else if (options.quality === 'high') {
+        where.push(`${prefix}type = 'image' AND ${prefix}width >= 1280 AND ${prefix}height >= 720`);
     }
     if (options.after) {
         params.push(options.after);

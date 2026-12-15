@@ -35,6 +35,8 @@ import { resolveSubscriptionTarget } from './telegramSubscriptionManagement.js';
 import { compactTelegramDownloadHistory } from './telegramDownloadHistoryPolicy.js';
 import { filterTelegramSubscriptionAdvertisements } from './telegramSubscriptionAdFilter.js';
 import type { TelegramAdFilterMode } from './telegramAdClassifier.js';
+import { collectTelegramResourceCandidates } from './resource/telegramResourceCollection.js';
+import { captureTelegramResourceMedia } from './resource/telegramResourceMedia.js';
 import { DEFAULT_LOCALE, t, type TelegramLocale } from '../i18n/telegram.js';
 import { getProviderDisplayName } from '../utils/providerMetadata.js';
 import { getTelegramUserLocaleOrDefault } from './telegramLocalePreferences.js';
@@ -262,6 +264,8 @@ interface TelegramCommentScanOptions {
     target?: StorageTargetSnapshot;
     progressMessageId?: number;
     onCreated?: (jobId: string) => Promise<void> | void;
+    imageMinWidth?: number | null;
+    imageMinHeight?: number | null;
 }
 
 export interface ChannelJobAdmissionInput {
@@ -349,11 +353,13 @@ async function shouldSkipTelegramPhotosInBatch(): Promise<boolean> {
 
 async function filterConfiguredTelegramSubscriptionFiles(
     messages: Api.Message[],
-    subscription: { file_filter_mode?: TelegramSubscriptionFileFilter['fileFilterMode']; file_filter_types?: TelegramBatchFileType[] },
+    subscription: { file_filter_mode?: TelegramSubscriptionFileFilter['fileFilterMode']; file_filter_types?: TelegramBatchFileType[]; image_min_width?: number | null; image_min_height?: number | null },
 ): Promise<Api.Message[]> {
     return filterTelegramSubscriptionFiles(messages, {
         fileFilterMode: subscription.file_filter_mode || 'all',
         fileFilterTypes: subscription.file_filter_types || [],
+        imageMinWidth: subscription.image_min_width ?? null,
+        imageMinHeight: subscription.image_min_height ?? null,
     }, await shouldSkipTelegramPhotosInBatch());
 }
 
@@ -403,7 +409,11 @@ async function buildDownloadScanResult(
     options: TelegramCommentScanOptions = {},
 ): Promise<TelegramDownloadScanResult> {
     const skipTelegramPhotos = await shouldSkipTelegramPhotosInBatch();
-    const filteredMessages = filterTelegramBatchMessages(messages, skipTelegramPhotos);
+    const filteredMessages = filterTelegramSubscriptionFiles(messages, {
+        fileFilterMode: 'all', fileFilterTypes: [],
+        imageMinWidth: options.imageMinWidth ?? null,
+        imageMinHeight: options.imageMinHeight ?? null,
+    }, skipTelegramPhotos);
     const refs = filteredMessages
         .map(message => toChannelDownloadRef(source, message))
         .filter((ref): ref is TelegramDownloadMessageRef => Boolean(ref));
@@ -414,12 +424,16 @@ async function buildDownloadScanResult(
         ...options,
         commentsMaxPerPost: options.commentsMaxPerPost || TELEGRAM_COMMENTS_MAX_PER_POST,
         onRefDiscovered: async ref => {
-            if (skipTelegramPhotos && ref.message && filterTelegramBatchMessages([ref.message], true).length === 0) return;
+            if (ref.message && filterTelegramSubscriptionFiles([ref.message], {
+                fileFilterMode: 'all', fileFilterTypes: [], imageMinWidth: options.imageMinWidth ?? null, imageMinHeight: options.imageMinHeight ?? null,
+            }, skipTelegramPhotos).length === 0) return;
             await options.onRefDiscovered?.(ref);
         },
     });
-    if (skipTelegramPhotos) {
-        commentScan.refs = commentScan.refs.filter(ref => !ref.message || filterTelegramBatchMessages([ref.message], true).length > 0);
+    if (skipTelegramPhotos || options.imageMinWidth || options.imageMinHeight) {
+        commentScan.refs = commentScan.refs.filter(ref => !ref.message || filterTelegramSubscriptionFiles([ref.message], {
+            fileFilterMode: 'all', fileFilterTypes: [], imageMinWidth: options.imageMinWidth ?? null, imageMinHeight: options.imageMinHeight ?? null,
+        }, skipTelegramPhotos).length > 0);
         commentScan.mediaFound = commentScan.refs.length;
     }
     refs.push(...commentScan.refs);
@@ -602,7 +616,7 @@ export async function createSubscriptionDownloadJob(input: {
     locale?: TelegramLocale;
 }): Promise<string> {
     const subscriptionResult = await query(
-        `SELECT id, enabled, target_mode, target_provider, target_account_id, file_filter_mode, file_filter_types
+        `SELECT id, enabled, target_mode, target_provider, target_account_id, file_filter_mode, file_filter_types, image_min_width, image_min_height
          FROM telegram_channel_subscriptions
          WHERE id = $1 AND user_id = $2`,
         [input.subscriptionId, input.userId],
@@ -785,8 +799,8 @@ export async function subscribeTelegramChannel(
     const title = resolved.title || getEntityTitle(resolved.entity, resolved.source);
 
     const persist = (runQuery: typeof query) => runQuery(
-        `INSERT INTO telegram_channel_subscriptions (user_id, chat_id, source, source_original, source_type, title, last_message_id, folder_override, enabled, disabled_reason, disabled_at, target_mode, target_provider, target_account_id, ad_filter_mode, file_filter_mode, file_filter_types)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, NULL, NULL, $9, $10, $11, $12, $14, $15::text[])
+        `INSERT INTO telegram_channel_subscriptions (user_id, chat_id, source, source_original, source_type, title, last_message_id, folder_override, enabled, disabled_reason, disabled_at, target_mode, target_provider, target_account_id, ad_filter_mode, file_filter_mode, file_filter_types, image_min_width, image_min_height)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, NULL, NULL, $9, $10, $11, $12, $14, $15::text[], $16, $17)
          ON CONFLICT (user_id, source)
          DO UPDATE SET chat_id = EXCLUDED.chat_id, source_original = EXCLUDED.source_original,
              source_type = EXCLUDED.source_type, title = EXCLUDED.title, folder_override = EXCLUDED.folder_override,
@@ -797,10 +811,12 @@ export async function subscribeTelegramChannel(
              ad_filter_mode = CASE WHEN $13::boolean THEN EXCLUDED.ad_filter_mode ELSE telegram_channel_subscriptions.ad_filter_mode END,
              file_filter_mode = CASE WHEN $13::boolean THEN EXCLUDED.file_filter_mode ELSE telegram_channel_subscriptions.file_filter_mode END,
              file_filter_types = CASE WHEN $13::boolean THEN EXCLUDED.file_filter_types ELSE telegram_channel_subscriptions.file_filter_types END,
+             image_min_width = CASE WHEN $13::boolean THEN EXCLUDED.image_min_width ELSE telegram_channel_subscriptions.image_min_width END,
+             image_min_height = CASE WHEN $13::boolean THEN EXCLUDED.image_min_height ELSE telegram_channel_subscriptions.image_min_height END,
              updated_at = NOW()
-         WHERE NOT $19::boolean AND (NOT $16::boolean OR (telegram_channel_subscriptions.target_mode = 'fixed'
-             AND telegram_channel_subscriptions.target_provider = $17
-             AND telegram_channel_subscriptions.target_account_id IS NOT DISTINCT FROM $18::uuid))
+         WHERE NOT $21::boolean AND (NOT $18::boolean OR (telegram_channel_subscriptions.target_mode = 'fixed'
+             AND telegram_channel_subscriptions.target_provider = $19
+             AND telegram_channel_subscriptions.target_account_id IS NOT DISTINCT FROM $20::uuid))
          RETURNING *`,
         [userId, chatId || null, resolved.source, resolved.originalSource, resolved.sourceType, title, latestMessageId, folderOverride || null,
             configuration?.targetMode || 'follow_global',
@@ -808,6 +824,7 @@ export async function subscribeTelegramChannel(
             configuration?.targetMode === 'fixed' ? configuration.targetAccountId : null,
             configuration?.adFilterMode || 'off', Boolean(configuration),
             configuration?.fileFilterMode || 'all', configuration?.fileFilterTypes || [],
+            configuration?.imageMinWidth ?? null, configuration?.imageMinHeight ?? null,
             Boolean(requiredExistingTarget), requiredExistingTarget?.provider.name || null, requiredExistingTarget?.accountId || null, createOnly],
     );
     // Web configuration and account validation commit together; unchanged Bot callers
@@ -823,21 +840,66 @@ export async function subscribeTelegramChannel(
     return subscription;
 }
 
+function formatTelegramDateOnly(date: Date): string {
+    return date.toISOString().slice(0, 10);
+}
+
+export async function enqueueTelegramSubscriptionBackfill(
+    subscription: Record<string, any>,
+    days: number,
+    locale: TelegramLocale = DEFAULT_LOCALE,
+): Promise<string> {
+    const normalizedDays = Math.max(1, Math.min(3650, Math.floor(days)));
+    const endDate = new Date();
+    const startDate = new Date(endDate);
+    startDate.setUTCDate(startDate.getUTCDate() - normalizedDays + 1);
+    const fileFilterMode = subscription.file_filter_mode || 'all';
+    const configuredTypes = Array.isArray(subscription.file_filter_types) ? subscription.file_filter_types : [];
+    const requestedFileTypes = fileFilterMode === 'include'
+        ? configuredTypes
+        : fileFilterMode === 'exclude'
+            ? TELEGRAM_BATCH_FILE_TYPES.filter(type => !configuredTypes.includes(type))
+            : undefined;
+    const target = resolveSubscriptionTarget(
+        subscription,
+        () => storageManager.getActiveTarget(),
+        (provider, accountId) => storageManager.getTarget(provider, accountId),
+    );
+    const { jobId } = await admitTelegramArchive({
+        userId: Number(subscription.user_id),
+        chatId: subscription.chat_id == null ? undefined : String(subscription.chat_id),
+        source: String(subscription.source),
+        mode: 'date',
+        startDate: formatTelegramDateOnly(startDate),
+        endDate: formatTelegramDateOnly(endDate),
+        folderOverride: subscription.folder_override || null,
+        target,
+        requestedFileTypes,
+        imageMinWidth: subscription.image_min_width ?? null,
+        imageMinHeight: subscription.image_min_height ?? null,
+        largeRangeConfirmed: true,
+         options: { locale, imageMinWidth: subscription.image_min_width ?? null, imageMinHeight: subscription.image_min_height ?? null },
+    });
+    requestTelegramJobRecovery();
+    return jobId;
+}
+
 export async function updateTelegramSubscriptionConfiguration(subscriptionId: string, configuration: TelegramSubscriptionConfiguration, requiredExistingTarget?: StorageTargetSnapshot) {
     return withTelegramSubscriptionTarget(configuration, async client => {
         const result = await client.query(
             `UPDATE telegram_channel_subscriptions
              SET folder_override = $2, target_mode = $3, target_provider = $4,
                  target_account_id = $5, ad_filter_mode = $6,
-                 file_filter_mode = $7, file_filter_types = $8::text[], updated_at = NOW()
-             WHERE id = $1::uuid AND (NOT $9::boolean OR (target_mode='fixed'
-                 AND target_provider=$10 AND target_account_id IS NOT DISTINCT FROM $11::uuid))
+                  file_filter_mode = $7, file_filter_types = $8::text[], image_min_width = $9, image_min_height = $10, updated_at = NOW()
+              WHERE id = $1::uuid AND (NOT $11::boolean OR (target_mode='fixed'
+                  AND target_provider=$12 AND target_account_id IS NOT DISTINCT FROM $13::uuid))
              RETURNING *`,
             [subscriptionId, configuration.folderOverride, configuration.targetMode,
                 configuration.targetMode === 'fixed' ? configuration.targetProvider : null,
                 configuration.targetMode === 'fixed' ? configuration.targetAccountId : null,
-                configuration.adFilterMode, configuration.fileFilterMode, configuration.fileFilterTypes,
-                Boolean(requiredExistingTarget), requiredExistingTarget?.provider.name || null, requiredExistingTarget?.accountId || null],
+                 configuration.adFilterMode, configuration.fileFilterMode, configuration.fileFilterTypes,
+                 configuration.imageMinWidth, configuration.imageMinHeight,
+                 Boolean(requiredExistingTarget), requiredExistingTarget?.provider.name || null, requiredExistingTarget?.accountId || null],
         );
         return result.rows[0] || null;
     });
@@ -846,7 +908,7 @@ export async function updateTelegramSubscriptionConfiguration(subscriptionId: st
 export async function listTelegramSubscriptions(userId: number, includeDisabled = false) {
     const result = await query(
         `SELECT id, source, source_original, source_type, title, last_message_id, folder_override, enabled, disabled_reason, disabled_at,
-                target_mode, target_provider, target_account_id, file_filter_mode, file_filter_types,
+                target_mode, target_provider, target_account_id, file_filter_mode, file_filter_types, image_min_width, image_min_height,
                 last_scan_at, last_success_at, last_error, last_result,
                 CASE WHEN enabled THEN NOW() + ($3::int * INTERVAL '1 millisecond') ELSE NULL END AS next_scan_at,
                 updated_at
@@ -1583,9 +1645,10 @@ async function prepareTelegramJobFileSelection(jobId: string): Promise<Array<{ f
             return [];
         }
         if (availableFileTypes.length > 0) {
-            const params = { ...job.params, availableFileTypes,
-                selectedFileTypes: availableFileTypes.map(item => item.fileType), fileSelectionConfirmed: false };
-            await client.query(`UPDATE telegram_background_jobs SET status='awaiting_selection', download_status='pending',
+            const selectedFileTypes = availableFileTypes.map(item => item.fileType);
+            const params = { ...job.params, availableFileTypes, selectedFileTypes, fileSelectionConfirmed: true };
+            await client.query(`UPDATE telegram_background_jobs SET status='queued', download_status='pending',
+                total_count=(SELECT COUNT(*) FROM telegram_download_items WHERE job_id=$1 AND status='pending'),
                 params=$2::jsonb, updated_at=NOW() WHERE id=$1`, [jobId, JSON.stringify(params)]);
         }
         await client.query('COMMIT');
@@ -1766,7 +1829,9 @@ async function runSegmentedTelegramJob(botClient: TelegramClient, requestMessage
             const messages = await expandTelegramMediaGroups(segment.messages, segment.pageMessages,
                 ids => reader.read({ ids }, checkpointId || segment.messages[0]?.id || 0), messageHasMedia, {
                     onMedia: async (discovered, album) => {
-                        const refs = filterTelegramBatchMessages(discovered, skipPhotos)
+                        const refs = filterTelegramSubscriptionFiles(discovered, {
+                            fileFilterMode: 'all', fileFilterTypes: [], imageMinWidth: params.imageMinWidth ?? null, imageMinHeight: params.imageMinHeight ?? null,
+                        }, skipPhotos)
                             .map(message => toChannelDownloadRef(source, message))
                             .filter((ref): ref is TelegramDownloadMessageRef => Boolean(ref));
                         await persistTelegramDownloadRefs(jobId, source, refs, folderOverride);
@@ -1803,6 +1868,8 @@ async function runSegmentedTelegramJob(botClient: TelegramClient, requestMessage
                 ...options,
                 includeComments: Boolean(params.includeComments),
                 commentsMaxPerPost: params.commentsMaxPerPost || TELEGRAM_COMMENTS_MAX_PER_POST,
+                imageMinWidth: params.imageMinWidth ?? null,
+                imageMinHeight: params.imageMinHeight ?? null,
                 signal,
                 onRefDiscovered,
                 onCommentScanProgress: async scanned => {
@@ -1861,7 +1928,8 @@ async function runSegmentedTelegramJob(botClient: TelegramClient, requestMessage
     await updateJob(jobId, { scan_status: 'done' });
     if (params.fileSelectionConfirmed !== true) {
         const availableFileTypes = await prepareTelegramJobFileSelection(jobId);
-        if (availableFileTypes === null || availableFileTypes.length > 0) {
+        const preparedJob = await getJob(jobId);
+        if (availableFileTypes === null || (availableFileTypes.length > 0 && preparedJob?.params?.fileSelectionConfirmed !== true)) {
             await notifyProgress(jobId, options);
             return { jobId, awaitingSelection: true, ...totals, requested: 0,
                 commentMessagesScanned: Number(cursor.commentMessagesScanned || 0), commentMediaFound: Number(cursor.commentMediaFound || 0) };
@@ -1885,6 +1953,8 @@ export interface TelegramArchiveAdmission {
     target: StorageTargetSnapshot;
     options?: TelegramCommentScanOptions;
     requestedFileTypes?: TelegramBatchFileType[];
+    imageMinWidth?: number | null;
+    imageMinHeight?: number | null;
     largeRangeConfirmed?: boolean;
     mcpRequest?: { clientId: string; requestId: string };
 }
@@ -1914,6 +1984,8 @@ export async function admitTelegramArchive(input: TelegramArchiveAdmission) {
             commentsMaxPerPost: options.commentsMaxPerPost || TELEGRAM_COMMENTS_MAX_PER_POST,
             fileSelectionConfirmed: false,
             requestedFileTypes: input.requestedFileTypes,
+            imageMinWidth: input.imageMinWidth ?? null,
+            imageMinHeight: input.imageMinHeight ?? null,
             progressMessageId: options.progressMessageId,
             ...(input.mcpRequest ? { mcpClientId: input.mcpRequest.clientId, mcpRequestId: input.mcpRequest.requestId } : {}),
             locale,
@@ -2266,7 +2338,8 @@ async function runSubscriptionScan(botClient: TelegramClient) {
 
         const result = await query(
         `SELECT id, user_id, chat_id, source, source_original, source_type, last_message_id, folder_override,
-                target_mode, target_provider, target_account_id, next_scan_at, ad_filter_mode, file_filter_mode, file_filter_types
+                target_mode, target_provider, target_account_id, next_scan_at, ad_filter_mode, file_filter_mode, file_filter_types, image_min_width, image_min_height,
+                resource_collection_enabled, resource_last_message_id
          FROM telegram_channel_subscriptions
          WHERE enabled = true
            AND (next_scan_at IS NULL OR next_scan_at <= NOW())
@@ -2279,17 +2352,49 @@ async function runSubscriptionScan(botClient: TelegramClient) {
             await assertTelegramSourceAllowed(row.source, row.source_original ? [row.source_original] : (row.source_type === 'private_invite' ? ['private_invite'] : []), locale);
             const latestMessageId = await getLatestMessageId(row.source);
             const lastMessageId = Number(row.last_message_id || 0);
+            const resourceCollectionEnabled = Boolean(row.resource_collection_enabled);
+            const resourceLastMessageId = Number(row.resource_last_message_id || 0);
             await query(`UPDATE telegram_channel_subscriptions
                          SET last_scan_at = NOW(), next_scan_at = NOW() + ($4::int * INTERVAL '1 millisecond'), last_error = NULL,
                              last_result = jsonb_build_object('status', CASE WHEN $2::int > $3::int THEN 'updates_found' ELSE 'no_updates' END,
                                                               'latestMessageId', $2::int, 'previousMessageId', $3::int)
                          WHERE id = $1`, [row.id, latestMessageId || 0, lastMessageId, SUBSCRIPTION_INTERVAL_MS]);
-            if (!latestMessageId || latestMessageId <= lastMessageId) continue;
+            if (!latestMessageId || (latestMessageId <= lastMessageId && (!resourceCollectionEnabled || latestMessageId <= resourceLastMessageId))) continue;
 
-            const count = Math.min(SUBSCRIPTION_SCAN_LIMIT, latestMessageId - lastMessageId);
-            const ids = Array.from({ length: count }, (_, index) => lastMessageId + index + 1);
+            const scanStartId = resourceCollectionEnabled
+                ? Math.min(lastMessageId, resourceLastMessageId)
+                : lastMessageId;
+            const count = Math.min(SUBSCRIPTION_SCAN_LIMIT, latestMessageId - scanStartId);
+            const ids = Array.from({ length: count }, (_, index) => scanStartId + index + 1);
+            const rawMessages = await expandMessagesWithMediaGroups(
+                row.source,
+                (await withTelegramAccount(String(row.source), 'scan', client => client.getMessages(String(row.source), { ids }))).filter(Boolean) as Api.Message[],
+            );
+            if (resourceCollectionEnabled) {
+                const resourceMessages = rawMessages.filter(message => Number(message.id || 0) > resourceLastMessageId);
+                try {
+                    await collectTelegramResourceCandidates({
+                        subscriptionId: String(row.id),
+                        source: String(row.source),
+                        messages: resourceMessages,
+                        throughMessageId: ids[ids.length - 1],
+                        captureMedia: row.resource_parser_config?.captureMedia !== false
+                            ? message => withTelegramAccount(String(row.source), 'scan', client => captureTelegramResourceMedia(client, message as Api.Message, String(row.source)))
+                            : undefined,
+                    });
+                } catch (error) {
+                    await query(
+                        `UPDATE telegram_channel_subscriptions
+                         SET resource_last_scan_at = NOW(), resource_last_error = $2,
+                             resource_last_result = jsonb_build_object('status', 'failed', 'error', $2::text), updated_at = NOW()
+                         WHERE id = $1`,
+                        [row.id, error instanceof Error ? error.message : String(error)],
+                    );
+                    console.error(`Telegram 资源采集失败 ${row.source}:`, error);
+                }
+            }
             const batchMessages = await filterConfiguredTelegramSubscriptionFiles(
-                await expandMessagesWithMediaGroups(row.source, (await withTelegramAccount(String(row.source), 'scan', client => client.getMessages(String(row.source), { ids }))).filter(Boolean) as Api.Message[]),
+                rawMessages.filter(message => Number(message.id || 0) > lastMessageId),
                 row,
             );
             if (batchMessages.length === 0) {

@@ -4,6 +4,7 @@ import readline from 'readline';
 import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 import { ownUserTransport } from '../services/telegramUserTransport.js';
+import { getTelegramProxy } from '../services/telegramProxy.js';
 
 async function main() {
   const apiId = parseInt(process.env.TELEGRAM_API_ID || '0');
@@ -23,6 +24,7 @@ async function main() {
   const ask = (question: string) => new Promise<string>(resolve => rl.question(question, resolve));
 
   const client = ownUserTransport(new TelegramClient(new StringSession(''), apiId, apiHash, {
+    proxy: getTelegramProxy(),
     connectionRetries: 1,
     useWSS: false,
   }), { accountId: 'cli-login' });

@@ -55,6 +55,7 @@ telegram_user_session*.txt
 *.p12
 *.pfx
 *.dump
+*.tmp
 *.backup
 *.bak
 *.tar

@@ -1,11 +1,13 @@
-import { Fragment, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { ArrowLeft, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Filter, Folder, FolderPlus, RefreshCw, Search, Upload, X } from "../ui/icons";
+import { Fragment, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { ArrowLeft, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Folder, FolderPlus, RefreshCw, Upload } from "../ui/icons";
+import { SearchFilters } from "../ui/SearchFilters";
 import { useTranslation } from "react-i18next";
 import { Button } from "../ui/Button";
 import { FileCard } from "../ui/FileCard";
 import { FolderCard, type FolderData } from "../ui/FolderCard";
 import { BulkActionToolbar } from "../ui/BulkActionToolbar";
 import { FileTypeFilter, type FileTypeCategory } from "../ui/FileTypeFilter";
+import { ImageQualityFilter, type ImageQualityFilterValue } from "../ui/ImageQualityFilter";
 import { ViewToggle } from "../ui/ViewToggle";
 import { EmptyState } from "../ui/EmptyState";
 import { IndeterminateSpinner } from "../ui/IndeterminateSpinner";
@@ -45,6 +47,10 @@ interface FilesPageProps {
     searchQuery: string;
     onSearchChange: (query: string) => void;
     onFileTypeChange: (category: FileTypeCategory) => void;
+    imageQuality?: ImageQualityFilterValue;
+    onImageQualityChange: (quality: ImageQualityFilterValue) => void;
+    onDeleteLowQuality?: () => void;
+    qualityDeleteDisabled: boolean;
     onClearFilter: () => void;
     sortConfig: { key: 'name' | 'date'; direction: 'asc' | 'desc' };
     onSort: (key: 'name' | 'date') => void;
@@ -100,6 +106,7 @@ interface FilesPageProps {
 export const FilesPage = (props: FilesPageProps) => {
     const {
         currentCategory, currentFolder, browseStorageLabel, onExitStorageBrowse, searchQuery, onSearchChange, onFileTypeChange,
+        imageQuality, onImageQualityChange, onDeleteLowQuality, qualityDeleteDisabled,
         onClearFilter, sortConfig, onSort, viewMode, onViewModeChange, onUpload,
         onRefresh, onCreateFolder, onNavigateFolder, folders, renderedFiles,
         displayedFileCount, loading, initialEmpty, queryError, isStale, emptyKind,
@@ -112,14 +119,13 @@ export const FilesPage = (props: FilesPageProps) => {
     const sortLabel = sortConfig.key === 'name'
         ? (sortConfig.direction === 'asc' ? copy.nameAsc : copy.nameDesc)
         : (sortConfig.direction === 'asc' ? copy.dateAsc : copy.dateDesc);
-    const [filtersOpen, setFiltersOpen] = useState(false);
     const [folderPage, setFolderPage] = useState(0);
     const foldersSection = useRef<HTMLElement>(null);
     const filesSection = useRef<HTMLElement>(null);
     const lastPage = Math.max(0, Math.ceil(folders.length / FOLDERS_PER_PAGE) - 1);
     const page = Math.min(folderPage, lastPage);
     const visibleFolders = folders.slice(page * FOLDERS_PER_PAGE, (page + 1) * FOLDERS_PER_PAGE);
-    useLayoutEffect(() => setFolderPage(0), [currentCategory, currentFolder, browseStorageLabel, searchQuery, sortConfig]);
+    useLayoutEffect(() => setFolderPage(0), [currentCategory, currentFolder, browseStorageLabel, searchQuery, sortConfig, imageQuality]);
     useLayoutEffect(() => setFolderPage(current => Math.min(current, lastPage)), [lastPage]);
 
     const jumpToSection = (section: HTMLElement | null) => {
@@ -133,13 +139,19 @@ export const FilesPage = (props: FilesPageProps) => {
         }
         previousWindow.current = pagination.renderWindow;
     }, [loading, pagination.renderWindow]);
-    const filtersId = useId();
     const fileIds = new Set(selection.fileIds);
     const folderNames = new Set(selection.folderNames);
     const visibleCount = renderedFiles.length + visibleFolders.length;
     const selectedVisibleCount = renderedFiles.filter(file => fileIds.has(file.id)).length + visibleFolders.filter(folder => folderNames.has(folder.name)).length;
     const allVisibleSelected = visibleCount > 0 && visibleCount === selectedVisibleCount;
-    const filterActive = currentCategory !== 'all' && currentCategory !== 'favorites';
+    const categoryActive = currentCategory !== 'all' && currentCategory !== 'favorites';
+    const qualityActive = imageQuality !== undefined && imageQuality !== 'all';
+    const filterActive = categoryActive || qualityActive;
+    const clearFilters = () => {
+        if (currentCategory !== 'favorites') return onClearFilter();
+        onImageQualityChange('all');
+        onSearchChange('');
+    };
     const filterLabel = i18n.language.startsWith('zh') ? '筛选与排序' : i18n.language.startsWith('ru') ? 'Фильтры и сортировка' : 'Filter & sort';
     const categoryLabel = currentCategory === 'favorites' ? t('sidebar.favorites')
         : currentCategory === 'media' ? t('sidebar.media')
@@ -163,19 +175,17 @@ export const FilesPage = (props: FilesPageProps) => {
             {browseStorageLabel && <p className="min-w-0 break-words text-sm text-muted-foreground">{t('appCopy.readOnlyStorage', { storage: browseStorageLabel })}</p>}
 
             <section data-testid="file-toolbar" className="tv-panel tv-files-filters" aria-label={t('app.fileTypes.filter')}>
-                <div data-testid="file-toolbar-primary" className="tv-files-search-row min-w-0">
-                    <label className="tv-files-search">
-                        <Search aria-hidden="true" />
-                        <input type="search" className="tv-field" placeholder={t('app.searchPlaceholder')} aria-label={t('app.mobileSearch')} value={searchQuery} onChange={event => onSearchChange(event.target.value)} />
-                    </label>
-                    <Button variant="outline" className="tv-files-filter-toggle" data-active={filterActive} aria-expanded={filtersOpen} aria-controls={filtersId} onClick={() => setFiltersOpen(open => !open)}>
-                        <Filter aria-hidden="true" /><span>{filterLabel}</span>
-                        {filterActive && <span className="tv-files-filter-count">1</span>}
-                        <ChevronDown className={filtersOpen ? 'is-open' : ''} aria-hidden="true" />
-                    </Button>
-                </div>
-                <div id={filtersId} className="tv-files-filter-options" hidden={!filtersOpen}>
+                <SearchFilters testId="file-toolbar-primary" query={searchQuery} onSearch={onSearchChange} onClear={clearFilters}
+                    placeholder={t('app.searchPlaceholder')} searchLabel={t('app.mobileSearch')} filterLabel={filterLabel}
+                    activeFilters={[categoryActive ? categoryLabel : '', qualityActive ? t(`files.quality.${imageQuality}`) : ''].filter(Boolean)}>
                     {currentCategory !== 'favorites' && <FileTypeFilter value={currentCategory} onChange={onFileTypeChange} />}
+                    {imageQuality && <div className="flex flex-wrap items-center gap-2">
+                        <ImageQualityFilter value={imageQuality} onChange={onImageQualityChange} />
+                        {imageQuality === 'low' && displayedFileCount > 0 && onDeleteLowQuality && <Button
+                            variant="destructive-outline" size="sm" disabled={qualityDeleteDisabled} onClick={onDeleteLowQuality}>
+                            {t('files.quality.deleteLoaded')}
+                        </Button>}
+                    </div>}
                     <div className="tv-files-sort-options">
                     <label className="tv-files-sort">
                         <span className="sr-only">{copy.sort}</span>
@@ -189,13 +199,7 @@ export const FilesPage = (props: FilesPageProps) => {
                         <span>{sortLabel}</span>
                     </Button>
                     </div>
-                </div>
-                {(filterActive || searchQuery) && (
-                    <div className="tv-files-filter-summary">
-                        <div>{filterActive && <span className="tv-badge">{categoryLabel}</span>}{searchQuery && <span className="tv-files-query" title={searchQuery}>{searchQuery}</span>}</div>
-                        <Button variant="ghost" size="sm" onClick={currentCategory === 'favorites' ? () => onSearchChange('') : onClearFilter}><X aria-hidden="true" />{t('files.clearFilters')}</Button>
-                    </div>
-                )}
+                </SearchFilters>
             <div className="tv-files-library-toolbar">
                 {!browseStorageLabel && <Button className="tv-files-selection-toggle" variant={selection.active ? 'secondary' : 'outline'} size="sm" aria-pressed={selection.active} onClick={selection.onToggle}>
                     <CheckSquare aria-hidden="true" /><span>{t(selection.active ? 'files.exitSelection' : 'files.select')}</span>
@@ -240,7 +244,7 @@ export const FilesPage = (props: FilesPageProps) => {
                 ) : queryError && !isStale ? (
                     <EmptyState kind={emptyKind} onRetry={onRefresh} />
                 ) : displayedFileCount === 0 && folders.length === 0 ? (
-                    currentCategory === 'favorites' && !searchQuery ? <div className="tv-panel tv-favorites-empty"><h3>{copy.favorites}</h3><p>{copy.favoritesHint}</p><Button variant="outline" onClick={onClearFilter}>{copy.browse}</Button></div> : <EmptyState kind={emptyKind} onRetry={onRefresh} onClearSearch={() => onSearchChange('')} onClearFilter={onClearFilter} />
+                    currentCategory === 'favorites' && !searchQuery && !qualityActive ? <div className="tv-panel tv-favorites-empty"><h3>{copy.favorites}</h3><p>{copy.favoritesHint}</p><Button variant="outline" onClick={onClearFilter}>{copy.browse}</Button></div> : <EmptyState kind={qualityActive && !searchQuery ? 'empty-filter' : emptyKind} onRetry={onRefresh} onClearSearch={() => onSearchChange('')} onClearFilter={clearFilters} />
                 ) : (
                     <>
                         {folders.length > 0 && (

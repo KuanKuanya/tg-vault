@@ -4,8 +4,8 @@ services:
     pull_policy: never
     build:
       context: ./frontend
-      sbom: true
-      provenance: mode=max
+      sbom: false
+      provenance: false
       args:
         SOURCE_REVISION: ${SOURCE_REVISION:-unknown}
         SOURCE_VERSION: ${SOURCE_VERSION:-worktree}
@@ -14,8 +14,8 @@ services:
     pull_policy: never
     build: &backend-source-build
       context: ./backend
-      sbom: true
-      provenance: mode=max
+      sbom: false
+      provenance: false
       args:
         SOURCE_REVISION: ${SOURCE_REVISION:-unknown}
         SOURCE_VERSION: ${SOURCE_VERSION:-worktree}

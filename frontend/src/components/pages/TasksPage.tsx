@@ -280,9 +280,11 @@ export const TasksPage = ({ onUnauthorized, onOpenUploads, onShowAllTasks, onOpe
                     {initialAccountId && <p>{t('tasks.subtitleScoped')}</p>}
                     {initialAccountId && <button type="button" className="op-text-button op-scope-link" onClick={onShowAllTasks}>{t('tasks.showAll')}</button>}
                 </div>
-                <Button variant="outline" className="op-action" aria-label={t('tasks.actions.refreshAria')} onClick={() => void loadTasks(true)} disabled={refreshing}>
-                    {refreshing ? <IndeterminateSpinner label={t('tasks.loading.refresh')} size="sm" /> : <RefreshCw className="h-4 w-4" />}{t('tasks.actions.refresh')}
-                </Button>
+                <div className="op-actions">
+                    <Button variant="outline" className="op-action" aria-label={t('tasks.actions.refreshAria')} onClick={() => void loadTasks(true)} disabled={refreshing}>
+                        {refreshing ? <IndeterminateSpinner label={t('tasks.loading.refresh')} size="sm" /> : <RefreshCw className="h-4 w-4" />}{t('tasks.actions.refresh')}
+                    </Button>
+                </div>
             </header>
 
             {notice && <div className="op-notice op-notice--success" role="status" aria-live="polite"><span>{notice.message}</span><button type="button" className="op-icon-button" onClick={() => setNotice(null)} aria-label={t('tasks.actions.closeNotice')} title={t('tasks.actions.closeNotice')}><X className="h-4 w-4" /></button></div>}

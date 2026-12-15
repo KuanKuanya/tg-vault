@@ -3,6 +3,7 @@ import { pool, query } from '../db/index.js';
 import { requireAuth } from './auth.js';
 import {
     createSubscriptionDownloadJob,
+    enqueueTelegramSubscriptionBackfill,
     subscribeTelegramChannel,
     updateTelegramSubscriptionConfiguration,
 } from '../services/telegramChannelJobs.js';
@@ -12,9 +13,17 @@ import {
     markTelegramSubscriptionAdDecision,
 } from '../services/telegramSubscriptionAdFilter.js';
 import type { TelegramAdFilterMode, TelegramAdRuleAction, TelegramAdRuleKind } from '../services/telegramAdClassifier.js';
+import {
+    getTelegramResourceCollection,
+    upsertTelegramResourceCollection,
+} from '../services/resource/telegramResourceCollection.js';
 import { parseTelegramSubscriptionFileFilter } from '../utils/telegramSubscriptionFileFilter.js';
 
-import { listSubscriptionRecipients, parseSubscriptionConfiguration } from '../services/telegramSubscriptionInput.js';
+import {
+    listSubscriptionRecipients,
+    parseSubscriptionConfiguration,
+    parseTelegramResourceCollectionConfiguration,
+} from '../services/telegramSubscriptionInput.js';
 
 const router = Router();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -49,6 +58,13 @@ router.post(['/', '/from-template'], requireAuth, async (req: Request, res: Resp
         return res.status(400).json({ error: '请选择有效的 Bot 通知用户' });
     }
     try {
+        const rawBackfillDays = req.body?.backfillDays;
+        const backfillDays = rawBackfillDays === undefined || rawBackfillDays === null || rawBackfillDays === ''
+            ? null
+            : Number(rawBackfillDays);
+        if (backfillDays !== null && (!Number.isInteger(backfillDays) || backfillDays < 1 || backfillDays > 3650)) {
+            return res.status(400).json({ error: '历史补下载天数必须是 1 到 3650 之间的整数' });
+        }
         const configuration = parseSubscriptionConfiguration(req.body);
         const recipients = await listSubscriptionRecipients();
         if (!recipients.some(recipient => recipient.userId === userId)) {
@@ -58,7 +74,10 @@ router.post(['/', '/from-template'], requireAuth, async (req: Request, res: Resp
             Number(userId), userId, source.trim(), configuration.folderOverride, undefined, configuration, undefined, req.path !== '/',
         );
         if (!subscription) return res.status(409).json({ code: 'SUBSCRIPTION_EXISTS', error: '该通知用户已订阅此频道，已有订阅未修改' });
-        res.status(201).json({ subscription });
+        const backfillJobId = backfillDays === null
+            ? null
+            : await enqueueTelegramSubscriptionBackfill(subscription, backfillDays);
+        res.status(201).json({ subscription, backfillJobId });
     } catch (error) {
         console.error('创建 Telegram 订阅失败:', error);
         res.status(400).json({ error: error instanceof Error ? error.message : '创建 Telegram 订阅失败' });
@@ -79,20 +98,51 @@ router.put('/:subscriptionId/config', requireAuth, async (req: Request, res: Res
     }
 });
 
+router.get('/:subscriptionId/resource-collection', requireAuth, async (req: Request, res: Response) => {
+    const subscriptionId = validateUuid(req.params.subscriptionId);
+    if (!subscriptionId) return res.status(400).json({ error: '无效的订阅 ID' });
+    try {
+        const resourceCollection = await getTelegramResourceCollection(subscriptionId);
+        if (!resourceCollection) return res.status(404).json({ error: '订阅不存在' });
+        res.json({ resourceCollection });
+    } catch (error) {
+        console.error('获取 Telegram 资源采集配置失败:', error);
+        res.status(500).json({ error: '获取 Telegram 资源采集配置失败' });
+    }
+});
+
+router.put('/:subscriptionId/resource-collection', requireAuth, async (req: Request, res: Response) => {
+    const subscriptionId = validateUuid(req.params.subscriptionId);
+    if (!subscriptionId) return res.status(400).json({ error: '无效的订阅 ID' });
+    try {
+        const resourceCollection = parseTelegramResourceCollectionConfiguration(req.body);
+        const existing = await getTelegramResourceCollection(subscriptionId);
+        if (!existing) return res.status(404).json({ error: '订阅不存在' });
+        const updated = await upsertTelegramResourceCollection(subscriptionId, resourceCollection);
+        if (!updated) return res.status(404).json({ error: '订阅不存在' });
+        const current = await getTelegramResourceCollection(subscriptionId);
+        if (!current) return res.status(404).json({ error: '订阅不存在' });
+        res.json({ resourceCollection: current });
+    } catch (error) {
+        console.error('更新 Telegram 资源采集配置失败:', error);
+        res.status(400).json({ error: error instanceof Error ? error.message : '更新 Telegram 资源采集配置失败' });
+    }
+});
+
 router.patch('/:subscriptionId/file-types', requireAuth, async (req: Request, res: Response) => {
     const subscriptionId = validateUuid(req.params.subscriptionId);
     if (!subscriptionId) return res.status(400).json({ error: '无效的订阅 ID' });
     try {
         if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)
-            || Object.keys(req.body).some(key => key !== 'fileFilterMode' && key !== 'fileFilterTypes')) {
-            throw new Error('请仅提交 fileFilterMode 和 fileFilterTypes');
+            || Object.keys(req.body).some(key => !['fileFilterMode', 'fileFilterTypes', 'imageMinWidth', 'imageMinHeight'].includes(key))) {
+            throw new Error('订阅文件筛选参数无效');
         }
         const preferences = parseTelegramSubscriptionFileFilter(req.body);
         const result = await query(
             `UPDATE telegram_channel_subscriptions
-             SET file_filter_mode = $2, file_filter_types = $3::text[], updated_at = NOW()
+             SET file_filter_mode = $2, file_filter_types = $3::text[], image_min_width = $4, image_min_height = $5, updated_at = NOW()
              WHERE id = $1::uuid RETURNING *`,
-            [subscriptionId, preferences.fileFilterMode, preferences.fileFilterTypes],
+            [subscriptionId, preferences.fileFilterMode, preferences.fileFilterTypes, preferences.imageMinWidth, preferences.imageMinHeight],
         );
         if (!result.rows[0]) return res.status(404).json({ error: '订阅不存在' });
         res.json({ subscription: result.rows[0] });
@@ -110,7 +160,9 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
                 `SELECT s.id, s.user_id, s.chat_id, s.source, s.source_original, s.source_type, s.title, s.last_message_id,
                         s.folder_override, s.enabled, s.disabled_reason, s.disabled_at, s.last_scan_at, s.last_success_at,
                         s.last_error, s.last_result, s.next_scan_at, s.target_mode, s.target_provider, s.target_account_id,
-                        s.ad_filter_mode, s.file_filter_mode, s.file_filter_types, s.created_at, s.updated_at,
+                        s.ad_filter_mode, s.file_filter_mode, s.file_filter_types, s.image_min_width, s.image_min_height,
+                        s.resource_collection_enabled, s.resource_last_message_id, s.resource_last_scan_at, s.resource_last_success_at,
+                        s.resource_last_error, s.resource_last_result, s.created_at, s.updated_at,
                         a.name AS target_account_name,
                         jsonb_build_object(
                             'blocked_count', COUNT(d.id) FILTER (WHERE d.decision = 'blocked'),

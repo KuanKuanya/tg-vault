@@ -5,6 +5,8 @@ import { filterTelegramBatchMessages, getTelegramBatchFileType, TELEGRAM_BATCH_F
 export interface TelegramSubscriptionFileFilter {
     fileFilterMode: 'all' | 'include' | 'exclude';
     fileFilterTypes: TelegramBatchFileType[];
+    imageMinWidth: number | null;
+    imageMinHeight: number | null;
 }
 
 export function parseTelegramSubscriptionFileFilter(input: Record<string, unknown>): TelegramSubscriptionFileFilter {
@@ -20,7 +22,16 @@ export function parseTelegramSubscriptionFileFilter(input: Record<string, unknow
         if (!types.includes(type)) types.push(type);
     }
     if (mode !== 'all' && types.length === 0) throw new Error('include/exclude 模式必须选择至少一种文件类型');
-    return { fileFilterMode: mode, fileFilterTypes: mode === 'all' ? [] : types };
+    const parseDimension = (value: unknown, field: string): number | null => {
+        if (value === undefined || value === null || value === '') return null;
+        const parsed = Number(value);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100000) throw new Error(`${field} 必须是 1 到 100000 之间的整数`);
+        return parsed;
+    };
+    const imageMinWidth = parseDimension(input.imageMinWidth, 'imageMinWidth');
+    const imageMinHeight = parseDimension(input.imageMinHeight, 'imageMinHeight');
+    if ((imageMinWidth === null) !== (imageMinHeight === null)) throw new Error('图片最低宽度和最低高度必须同时填写');
+    return { fileFilterMode: mode, fileFilterTypes: mode === 'all' ? [] : types, imageMinWidth, imageMinHeight };
 }
 
 export function filterTelegramSubscriptionFiles(
@@ -28,11 +39,17 @@ export function filterTelegramSubscriptionFiles(
     preferences: TelegramSubscriptionFileFilter,
     skipTelegramPhotos: boolean,
 ): Api.Message[] {
-    if (preferences.fileFilterMode === 'all') return filterTelegramBatchMessages(messages, skipTelegramPhotos);
-    return messages.filter(message => {
+    const typeFiltered = preferences.fileFilterMode === 'all'
+        ? filterTelegramBatchMessages(messages, skipTelegramPhotos)
+        : messages.filter(message => {
+            const fileInfo = extractFileInfo(message);
+            if (!fileInfo) return false;
+            const selected = preferences.fileFilterTypes.includes(getTelegramBatchFileType(fileInfo));
+            return preferences.fileFilterMode === 'include' ? selected : !selected;
+        });
+    return typeFiltered.filter(message => {
         const fileInfo = extractFileInfo(message);
-        if (!fileInfo) return false;
-        const selected = preferences.fileFilterTypes.includes(getTelegramBatchFileType(fileInfo));
-        return preferences.fileFilterMode === 'include' ? selected : !selected;
+        if (!fileInfo?.mimeType.startsWith('image/') || preferences.imageMinWidth === null || preferences.imageMinHeight === null) return true;
+        return Number(fileInfo.width || 0) >= preferences.imageMinWidth && Number(fileInfo.height || 0) >= preferences.imageMinHeight;
     });
 }

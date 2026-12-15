@@ -124,7 +124,7 @@ export function mapTelegramChannelJob(row: any, accountNames: ReadonlyMap<string
             provider,
             accountId,
             accountName: accountId ? params.storageAccountName || accountNames.get(accountId) || null : (provider === 'local' ? '服务器本地目录' : null),
-            folder: params.folderOverride == null ? null : String(params.folderOverride),
+            folder: params.folderOverride == null ? '自动分类：telegram/频道名/文件类型' : String(params.folderOverride),
         },
         counts: { total, completed, failed },
         bytes: { total: safeNumber(row?.total_bytes) + safeNumber(params.compactedTotalBytes),

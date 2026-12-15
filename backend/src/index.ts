@@ -42,6 +42,18 @@ import { recoverMcpUploads, stopMcpUploads } from './mcp/uploads.js';
 import { cleanupMcpRecords } from './mcp/operations.js';
 import { closeMcpLockPools } from './mcp/lockPool.js';
 import { recoverMcpFileBatches, stopMcpFileBatches } from './mcp/fileBatches.js';
+import resourceSourcesRouter from './routes/resourceSources.js';
+import resourceCandidatesRouter from './routes/resourceCandidates.js';
+import resourcePublishRouter from './routes/resourcePublish.js';
+import { configuredHaloPublisher, startHaloPublishWorker } from './services/resource/haloPublishWorker.js';
+import resourceProcessingRouter from './routes/resourceProcessing.js';
+import resourceVideoRouter from './routes/resourceVideo.js';
+import { startVideoBrandingWorker } from './services/resource/videoBrandingWorker.js';
+import resourceAdInsertionRouter from './routes/resourceAdInsertion.js';
+import resourceAssetsRouter from './routes/resourceAssets.js';
+import resourceDistributionsRouter from './routes/resourceDistributions.js';
+import { startDistributionScheduler } from './services/resource/distributionScheduler.js';
+import { prepareAcceptanceAccounts } from './services/pan/acceptancePanProvider.js';
 
 dotenv.config();
 const runtimeConfigSummary = validateRuntimeConfig();
@@ -58,6 +70,9 @@ const updateChecker = createUpdateChecker({
     sendBotMessage: sendUpdateNotificationToUser,
 });
 let updateCheckTimer: ReturnType<typeof setInterval> | null = null;
+let haloWorker: ReturnType<typeof startHaloPublishWorker> | undefined;
+let distributionWorker: ReturnType<typeof startDistributionScheduler> | undefined;
+let videoWorker: ReturnType<typeof startVideoBrandingWorker> | undefined;
 let readinessProbeTimer: ReturnType<typeof setInterval> | null = null;
 
 interface DependencyReadinessSnapshot {
@@ -211,6 +226,14 @@ app.use('/api/subscriptions', subscriptionsRouter);
 app.use('/api/storage', storageRouter);
 app.use('/api/qbittorrent', qbittorrentRouter);
 app.use('/api/system', createSystemRouter(updateChecker));
+app.use('/api/resource-sources', resourceSourcesRouter);
+app.use('/api/resource-candidates', resourceCandidatesRouter);
+app.use('/api/resource-publish', resourcePublishRouter);
+app.use('/api/resource-processing', resourceProcessingRouter);
+app.use('/api/resource-processing', resourceVideoRouter);
+app.use('/api/resource-processing', resourceAdInsertionRouter);
+app.use('/api/resource-assets', resourceAssetsRouter);
+app.use('/api/resource-distributions', resourceDistributionsRouter);
 
 // 健康检查（不需要认证）
 let applicationReady = false;
@@ -291,6 +314,7 @@ async function startTelegramRuntime(telegramConfig: Awaited<ReturnType<typeof ap
 }
 
 async function initializeApplication(): Promise<void> {
+    const haloPublisher = configuredHaloPublisher(process.env);
     await assertDatabaseCurrent();
     // Recovery belongs to application startup, never to read-only schema checks.
     // No previous-process download attempt can remain live before workers start.
@@ -325,6 +349,14 @@ async function initializeApplication(): Promise<void> {
     await recoverMediaDerivativeJobs();
     const dependencies = await refreshDependencyReadiness();
     if (!dependencies.ready) throw new Error(dependencies.error || '依赖就绪检查失败');
+    if (process.env.DISTRIBUTION_ACCEPTANCE_DEMO === 'true') {
+        const accounts = await prepareAcceptanceAccounts(pool);
+        distributionWorker = startDistributionScheduler(pool, accounts);
+        app.locals.distributionAccounts = accounts;
+    }
+    if (haloPublisher) haloWorker = startHaloPublishWorker(haloPublisher);
+    videoWorker = startVideoBrandingWorker();
+    app.locals.haloPublishWorkerEnabled = Boolean(haloWorker);
     readinessProbeTimer = setInterval(() => { void refreshDependencyReadiness(); }, 60_000);
     readinessProbeTimer.unref?.();
     if (updateCheckEnabled) {
@@ -384,7 +416,9 @@ async function shutdown(signal: string) {
     forceTimer.unref();
     stopMcpUploads();
     stopMcpFileBatches();
-    await Promise.allSettled([stopTelegramBot(), shutdownTelegramUserClientPool(), stopQbTasks()]);
+    await Promise.allSettled([
+        stopTelegramBot(), shutdownTelegramUserClientPool(), stopQbTasks(), haloWorker?.stop(), distributionWorker?.stop(), videoWorker?.stop(),
+    ]);
     if (server) {
         server.close(async () => {
             try {

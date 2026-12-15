@@ -1,0 +1,23 @@
+.tv-files-filters.tv-panel { padding: 12px; margin-bottom: 12px; box-shadow: none; }
+.tv-files-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.tv-files-search { position: relative; min-width: 0; }
+.tv-files-search > svg { position: absolute; left: 12px; top: 50%; width: 17px; height: 17px; transform: translateY(-50%); pointer-events: none; color: hsl(var(--muted-foreground)); }
+.tv-files-search input { width: 100%; height: 44px; padding: 9px 12px 9px 38px; }
+.tv-files-search-row > .tv-btn { min-height: 44px; }
+.tv-files-filter-toggle { max-width: 230px; }
+.tv-files-filter-toggle span { overflow-wrap: anywhere; }
+.tv-files-filter-toggle[data-active='true'] { background: hsl(var(--accent)); color: hsl(var(--accent-foreground)); border-color: hsl(var(--primary) / .35); }
+.tv-files-filter-toggle > .is-open { transform: rotate(180deg); }
+.tv-files-filter-count { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; background: hsl(var(--primary)); color: hsl(var(--primary-foreground)); font-size: 10px; }
+.tv-files-filter-options:not([hidden]) { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; padding: 12px 0; border-block: 1px solid hsl(var(--border)); }
+.tv-files-filter-options[hidden] { display: none; }
+.tv-files-filter-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; font-size: var(--tv-text-meta); }
+.tv-files-filter-summary > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1 1 180px; }
+.tv-files-filter-summary .tv-badge { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.tv-files-query { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: hsl(var(--muted-foreground)); }
+.tv-files-filter-summary > button { font-size: var(--tv-text-meta); }
+@media (max-width: 760px) {
+  .tv-files-search-row > .tv-files-filter-toggle { padding-inline: 10px; max-width: 130px; }
+  .tv-files-filter-toggle > svg { display: none; }
+  .tv-files-filters.tv-panel { padding: 10px; }
+}

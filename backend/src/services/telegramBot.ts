@@ -49,6 +49,7 @@ import { cancelTelegramWizard, submitTelegramWizard, type TelegramWizardSubmissi
 import { BOT_COMMANDS, buildBotCommandMenu, findBotCommand, normalizeBotCommandText } from '../utils/telegramCommandRegistry.js';
 import { TELEGRAM_BATCH_FILE_TYPES, type TelegramBatchFileType } from '../utils/telegramBatchMediaFilter.js';
 import { syncTelegramChannelCards } from './telegramChannelProgress.js';
+import { getTelegramProxy } from './telegramProxy.js';
 import { sanitizeCustomStoragePath, rememberRecentTelegramPathPersistent, buildPathPreviewLine, applyPendingTelegramPathInputPersistent, getPendingTelegramPathInput, clearPendingTelegramPathInput } from '../utils/telegramPathSettings.js';
 import { isTelegramSubscriptionVisibleInManagement } from './telegramSubscriptionVisibility.js';
 import { buildTelegramSubscriptionPage, buildSubscriptionOperations, parseTelegramSubscriptionCallback } from './telegramSubscriptionManagement.js';
@@ -1594,6 +1595,7 @@ async function initTelegramBotInternal(credentialsOverride?: TelegramBotCredenti
 
     try {
         const attemptClient = ownBotTransport(new TelegramClient(new StringSession(''), apiId, apiHash, {
+            proxy: getTelegramProxy(),
             connectionRetries: 1,
             reconnectRetries: 0,
             retryDelay: 1000,

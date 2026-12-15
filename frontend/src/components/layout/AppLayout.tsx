@@ -197,6 +197,7 @@ export const AppLayout = ({ children, activeCategory, onCategoryChange, storageS
         { id: "all", href: "/files", icon: Folder, label: t("sidebar.files") },
         { id: "favorites", href: "/files/favorites", icon: Star, label: t("sidebar.favorites") },
         { id: "tasks", href: "/tasks", icon: ListChecks, label: t("sidebar.tasks") },
+        { id: "resource-candidates", href: "/resource-candidates", icon: Sparkles, label: t("sidebar.resourceCandidates") },
         ...(qbittorrentEnabled ? [{ id: 'downloads', href: '/downloads', icon: Download, label: t('qbittorrent.nav') }] : []),
         { id: "subscriptions", href: "/subscriptions", icon: ListFilter, label: t('sidebar.subscriptions') },
         { id: "mcp", href: "/ai-access", icon: Network, label: t("mcp.nav") },

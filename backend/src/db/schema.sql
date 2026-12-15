@@ -2,6 +2,93 @@
 CREATE EXTENSION IF NOT EXISTS "pg_trgm" WITH SCHEMA public;
 CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA public;
 
+CREATE FUNCTION public.protect_ready_resource_asset_set() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    asset_count bigint;
+    incomplete_asset_count bigint;
+    parent_status text;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.status = 'READY' THEN
+            RAISE EXCEPTION 'ready resource asset sets are immutable';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.status = 'READY' AND (
+        NEW.status NOT IN ('READY', 'RETIRED')
+        OR
+        NEW.candidate_id IS DISTINCT FROM OLD.candidate_id
+        OR NEW.parent_set_id IS DISTINCT FROM OLD.parent_set_id
+        OR NEW.kind IS DISTINCT FROM OLD.kind
+        OR NEW.version IS DISTINCT FROM OLD.version
+        OR NEW.manifest_version IS DISTINCT FROM OLD.manifest_version
+        OR NEW.content_fingerprint IS DISTINCT FROM OLD.content_fingerprint
+    ) THEN
+        RAISE EXCEPTION 'ready resource asset set content is immutable';
+    END IF;
+    IF NEW.status = 'READY' AND (TG_OP = 'INSERT' OR OLD.status <> 'READY') THEN
+        SELECT count(*), count(*) FILTER (WHERE size_bytes IS NULL OR sha256 IS NULL)
+        INTO asset_count, incomplete_asset_count
+        FROM resource_assets WHERE asset_set_id = NEW.id;
+        IF asset_count = 0 OR incomplete_asset_count <> 0 THEN
+            RAISE EXCEPTION 'ready resource asset sets require a complete manifest';
+        END IF;
+        IF NEW.parent_set_id IS NOT NULL THEN
+            SELECT status INTO parent_status FROM resource_asset_sets WHERE id = NEW.parent_set_id;
+            IF parent_status IS DISTINCT FROM 'READY' THEN
+                RAISE EXCEPTION 'derived resource asset sets require a ready parent';
+            END IF;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.protect_ready_resource_assets() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    locked_set uuid;
+    set_status text;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        locked_set := OLD.asset_set_id;
+        SELECT status INTO set_status FROM resource_asset_sets WHERE id = locked_set FOR UPDATE;
+        IF set_status = 'READY' THEN
+            RAISE EXCEPTION 'members of ready resource asset sets are immutable';
+        END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' AND (TG_OP <> 'UPDATE' OR NEW.asset_set_id IS DISTINCT FROM OLD.asset_set_id) THEN
+        locked_set := NEW.asset_set_id;
+        SELECT status INTO set_status FROM resource_asset_sets WHERE id = locked_set FOR UPDATE;
+        IF set_status = 'READY' THEN
+            RAISE EXCEPTION 'members of ready resource asset sets are immutable';
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.protect_resource_halo_publish_snapshot() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.candidate_id IS DISTINCT FROM OLD.candidate_id
+       OR NEW.candidate_version IS DISTINCT FROM OLD.candidate_version
+       OR NEW.asset_set_id IS DISTINCT FROM OLD.asset_set_id
+       OR NEW.asset_set_version IS DISTINCT FROM OLD.asset_set_version
+       OR NEW.source_revision IS DISTINCT FROM OLD.source_revision
+       OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+       OR NEW.payload IS DISTINCT FROM OLD.payload THEN
+        RAISE EXCEPTION 'Halo publish outbox snapshots are immutable';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 CREATE FUNCTION public.update_updated_at() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -231,6 +318,380 @@ CREATE TABLE public.oauth_pending_flows (
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
+CREATE TABLE public.resource_ad_insertion_items (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    plan_id uuid NOT NULL,
+    source_asset_set_id uuid NOT NULL,
+    source_asset_id uuid NOT NULL,
+    destination_path text NOT NULL,
+    action text NOT NULL,
+    replaced_asset_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_ad_insertion_items_action_check CHECK ((action = ANY (ARRAY['INSERT'::text, 'SKIP'::text, 'REPLACE'::text]))),
+    CONSTRAINT resource_ad_insertion_items_check CHECK (((action = 'REPLACE'::text) = (replaced_asset_id IS NOT NULL))),
+    CONSTRAINT resource_ad_insertion_items_destination_path_check CHECK (((destination_path !~ '(^|/)\.{1,2}(/|$)|^/|/$|//|^[A-Za-z]:|[[:cntrl:]]'::text) AND (strpos(destination_path, '\'::text) = 0)))
+);
+
+CREATE TABLE public.resource_ad_insertion_plans (
+    id uuid NOT NULL,
+    candidate_id uuid NOT NULL,
+    input_set_id uuid NOT NULL,
+    ad_asset_set_id uuid NOT NULL,
+    job_id uuid NOT NULL,
+    idempotency_key text NOT NULL,
+    plan_version_token text NOT NULL,
+    policy_snapshot jsonb NOT NULL,
+    result_snapshot jsonb NOT NULL,
+    state text DEFAULT 'WAITING_APPROVAL'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_ad_insertion_plans_idempotency_key_check CHECK ((idempotency_key ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_ad_insertion_plans_plan_version_token_check CHECK ((plan_version_token ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_ad_insertion_plans_policy_snapshot_check CHECK ((jsonb_typeof(policy_snapshot) = 'object'::text)),
+    CONSTRAINT resource_ad_insertion_plans_result_snapshot_check CHECK ((jsonb_typeof(result_snapshot) = 'object'::text)),
+    CONSTRAINT resource_ad_insertion_plans_state_check CHECK ((state = ANY (ARRAY['WAITING_APPROVAL'::text, 'APPROVED'::text, 'STALE'::text, 'CANCELLED'::text])))
+);
+
+CREATE TABLE public.resource_asset_sets (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    parent_set_id uuid,
+    kind text NOT NULL,
+    version integer NOT NULL,
+    manifest_version integer DEFAULT 1 NOT NULL,
+    content_fingerprint text NOT NULL,
+    status text DEFAULT 'BUILDING'::text NOT NULL,
+    is_current boolean DEFAULT false NOT NULL,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_asset_sets_check CHECK (((NOT is_current) OR (status = 'READY'::text))),
+    CONSTRAINT resource_asset_sets_check1 CHECK (((kind = 'ORIGINAL'::text) = (parent_set_id IS NULL))),
+    CONSTRAINT resource_asset_sets_check2 CHECK ((parent_set_id <> id)),
+    CONSTRAINT resource_asset_sets_content_fingerprint_check CHECK ((content_fingerprint ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_asset_sets_kind_check CHECK ((kind = ANY (ARRAY['ORIGINAL'::text, 'CLEANED'::text, 'BRANDED'::text]))),
+    CONSTRAINT resource_asset_sets_manifest_version_check CHECK ((manifest_version > 0)),
+    CONSTRAINT resource_asset_sets_status_check CHECK ((status = ANY (ARRAY['BUILDING'::text, 'READY'::text, 'FAILED'::text, 'RETIRED'::text]))),
+    CONSTRAINT resource_asset_sets_version_check CHECK ((version > 0))
+);
+
+CREATE TABLE public.resource_assets (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    asset_set_id uuid NOT NULL,
+    file_id uuid,
+    relative_path text NOT NULL,
+    file_name text NOT NULL,
+    mime_type text,
+    size_bytes bigint,
+    sha256 text,
+    role text DEFAULT 'FILE'::text NOT NULL,
+    source_ref jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_assets_check CHECK (((file_name ~ '[^[:space:]]'::text) AND (file_name = "substring"(relative_path, '[^/]+$'::text)))),
+    CONSTRAINT resource_assets_relative_path_check CHECK (((relative_path !~ '(^|/)\.{1,2}(/|$)|^/|/$|//|^[A-Za-z]:|[[:cntrl:]]'::text) AND (strpos(relative_path, '\'::text) = 0))),
+    CONSTRAINT resource_assets_role_check CHECK ((role = ANY (ARRAY['FILE'::text, 'COVER'::text, 'AD_INSERT'::text]))),
+    CONSTRAINT resource_assets_sha256_check CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_assets_size_bytes_check CHECK ((size_bytes >= 0)),
+    CONSTRAINT resource_assets_source_ref_check CHECK ((jsonb_typeof(source_ref) = 'object'::text))
+);
+
+CREATE TABLE public.resource_candidates (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    source_id uuid NOT NULL,
+    raw_content_id uuid,
+    external_key text NOT NULL,
+    title text NOT NULL,
+    description text,
+    resource_type text DEFAULT 'generic'::text NOT NULL,
+    category text,
+    tags jsonb DEFAULT '[]'::jsonb NOT NULL,
+    release_year integer,
+    resource_version text,
+    platform text,
+    cover_url text,
+    confidence numeric(5,4),
+    status text DEFAULT 'draft'::text NOT NULL,
+    normalized_data jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    reviewed_at timestamp with time zone,
+    ingest_fingerprint text,
+    CONSTRAINT resource_candidates_ingest_fingerprint_check CHECK ((ingest_fingerprint ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_candidates_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'reviewing'::text, 'approved'::text, 'rejected'::text, 'duplicate'::text, 'published'::text, 'publish_failed'::text])))
+);
+
+CREATE TABLE public.resource_distribution_files (
+    target_id uuid NOT NULL,
+    asset_id uuid NOT NULL,
+    transfer_operation_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    provider_item_id text,
+    verified_at timestamp with time zone,
+    CONSTRAINT resource_distribution_files_check CHECK (((verified_at IS NULL) OR (provider_item_id IS NOT NULL))),
+    CONSTRAINT resource_distribution_files_provider_item_id_check CHECK ((provider_item_id ~ '[^[:space:]]'::text))
+);
+
+CREATE TABLE public.resource_distribution_plans (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    asset_set_id uuid NOT NULL,
+    asset_kind text DEFAULT 'ORIGINAL'::text NOT NULL,
+    source_ref jsonb DEFAULT '{}'::jsonb NOT NULL,
+    publish_policy text DEFAULT 'ANY_READY'::text NOT NULL,
+    idempotency_key text NOT NULL,
+    state text DEFAULT 'QUEUED'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_distribution_plans_idempotency_key_check CHECK ((idempotency_key ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_distribution_plans_publish_policy_check CHECK ((publish_policy = ANY (ARRAY['ANY_READY'::text, 'ALL_READY'::text]))),
+    CONSTRAINT resource_distribution_plans_source_ref_check CHECK ((jsonb_typeof(source_ref) = 'object'::text)),
+    CONSTRAINT resource_distribution_plans_state_check CHECK ((state = ANY (ARRAY['DRAFT'::text, 'QUEUED'::text, 'RUNNING'::text, 'PARTIAL_READY'::text, 'READY_FOR_REVIEW'::text, 'PUBLISHED'::text, 'FAILED'::text, 'PAUSED'::text, 'CANCELLED'::text])))
+);
+
+CREATE TABLE public.resource_distribution_schedule (
+    account_id uuid NOT NULL,
+    lease_token uuid,
+    lease_expires_at timestamp with time zone,
+    available_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_distribution_schedule_check CHECK (((lease_token IS NULL) = (lease_expires_at IS NULL)))
+);
+
+CREATE TABLE public.resource_distribution_targets (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    plan_id uuid NOT NULL,
+    asset_kind text DEFAULT 'ORIGINAL'::text NOT NULL,
+    provider text NOT NULL,
+    storage_account_id uuid NOT NULL,
+    target_folder text NOT NULL,
+    transfer_mode text NOT NULL,
+    transfer_task_source_type character varying(30) DEFAULT 'resource_distribution'::character varying NOT NULL,
+    transfer_task_id character varying(128) NOT NULL,
+    transfer_operation_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    share_operation_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    state text DEFAULT 'WAITING'::text NOT NULL,
+    stage text,
+    provider_task_id text,
+    provider_item_id text,
+    provider_parent_id text,
+    provider_revision text,
+    file_count integer,
+    total_size_bytes bigint,
+    content_fingerprint text,
+    verified_at timestamp with time zone,
+    last_error_code text,
+    last_error text,
+    retry_count integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_distribution_targets_check CHECK (((transfer_mode <> 'REMOTE_COPY'::text) OR (asset_kind = 'ORIGINAL'::text))),
+    CONSTRAINT resource_distribution_targets_check1 CHECK ((transfer_operation_id <> share_operation_id)),
+    CONSTRAINT resource_distribution_targets_check2 CHECK (((state <> ALL (ARRAY['FAILED_RETRYABLE'::text, 'FAILED_FINAL'::text, 'UNKNOWN_REQUIRES_RECONCILIATION'::text])) OR (stage IS NOT NULL))),
+    CONSTRAINT resource_distribution_targets_check3 CHECK (((state <> ALL (ARRAY['TRANSFERRED'::text, 'VERIFYING'::text, 'CREATING_SHARE'::text, 'READY'::text, 'BROKEN'::text])) OR (provider_item_id IS NOT NULL))),
+    CONSTRAINT resource_distribution_targets_check4 CHECK (((state <> ALL (ARRAY['CREATING_SHARE'::text, 'READY'::text, 'BROKEN'::text])) OR (verified_at IS NOT NULL))),
+    CONSTRAINT resource_distribution_targets_content_fingerprint_check CHECK ((content_fingerprint ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_distribution_targets_file_count_check CHECK ((file_count >= 0)),
+    CONSTRAINT resource_distribution_targets_provider_check CHECK ((provider = ANY (ARRAY['baidu'::text, 'quark'::text]))),
+    CONSTRAINT resource_distribution_targets_provider_item_id_check CHECK ((provider_item_id ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_distribution_targets_provider_task_id_check CHECK ((provider_task_id ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_distribution_targets_retry_count_check CHECK ((retry_count >= 0)),
+    CONSTRAINT resource_distribution_targets_stage_check CHECK ((stage = ANY (ARRAY['TRANSFERRING'::text, 'TRANSFERRED'::text, 'VERIFYING'::text, 'CREATING_SHARE'::text]))),
+    CONSTRAINT resource_distribution_targets_state_check CHECK ((state = ANY (ARRAY['WAITING'::text, 'TRANSFERRING'::text, 'TRANSFERRED'::text, 'VERIFYING'::text, 'CREATING_SHARE'::text, 'READY'::text, 'BROKEN'::text, 'FAILED_RETRYABLE'::text, 'FAILED_FINAL'::text, 'UNKNOWN_REQUIRES_RECONCILIATION'::text]))),
+    CONSTRAINT resource_distribution_targets_target_folder_check CHECK ((target_folder ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_distribution_targets_total_size_bytes_check CHECK ((total_size_bytes >= 0)),
+    CONSTRAINT resource_distribution_targets_transfer_mode_check CHECK ((transfer_mode = ANY (ARRAY['REMOTE_COPY'::text, 'STAGED_TRANSFER'::text]))),
+    CONSTRAINT resource_distribution_targets_transfer_task_id_check CHECK (((transfer_task_id)::text ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_distribution_targets_transfer_task_source_type_check CHECK (((transfer_task_source_type)::text = 'resource_distribution'::text))
+);
+
+CREATE TABLE public.resource_halo_publish_outbox (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    candidate_version text NOT NULL,
+    asset_set_id uuid NOT NULL,
+    asset_set_version integer NOT NULL,
+    source_revision text NOT NULL,
+    idempotency_key text NOT NULL,
+    payload jsonb NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    available_at timestamp with time zone DEFAULT now() NOT NULL,
+    lease_token uuid,
+    lease_expires_at timestamp with time zone,
+    result jsonb,
+    last_error_code text,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    requested_at timestamp with time zone DEFAULT clock_timestamp(),
+    CONSTRAINT resource_halo_publish_outbox_asset_set_version_check CHECK ((asset_set_version > 0)),
+    CONSTRAINT resource_halo_publish_outbox_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT resource_halo_publish_outbox_candidate_version_check CHECK ((candidate_version ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_halo_publish_outbox_check CHECK (((state = 'processing'::text) = ((lease_token IS NOT NULL) AND (lease_expires_at IS NOT NULL)))),
+    CONSTRAINT resource_halo_publish_outbox_check1 CHECK (((state = 'succeeded'::text) = (finished_at IS NOT NULL))),
+    CONSTRAINT resource_halo_publish_outbox_idempotency_key_check CHECK ((idempotency_key ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_halo_publish_outbox_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text)),
+    CONSTRAINT resource_halo_publish_outbox_source_revision_check CHECK ((source_revision ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_halo_publish_outbox_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'processing'::text, 'succeeded'::text, 'failed'::text, 'dead'::text, 'superseded'::text])))
+);
+
+CREATE TABLE public.resource_manual_shares (
+    asset_set_id uuid NOT NULL,
+    candidate_id uuid NOT NULL,
+    revision uuid DEFAULT gen_random_uuid() NOT NULL,
+    shares jsonb NOT NULL,
+    verified_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone DEFAULT (now() + '24:00:00'::interval) NOT NULL,
+    CONSTRAINT resource_manual_shares_check CHECK ((expires_at > verified_at)),
+    CONSTRAINT resource_manual_shares_shares_check CHECK (((jsonb_typeof(shares) = 'array'::text) AND ((jsonb_array_length(shares) >= 1) AND (jsonb_array_length(shares) <= 2))))
+);
+
+CREATE TABLE public.resource_processing_items (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    job_id uuid NOT NULL,
+    input_set_id uuid NOT NULL,
+    input_asset_id uuid NOT NULL,
+    output_set_id uuid,
+    output_asset_id uuid,
+    scan_version integer DEFAULT 1 NOT NULL,
+    action text NOT NULL,
+    reason_code text,
+    rule_id text,
+    before_sha256 text,
+    after_sha256 text,
+    status text DEFAULT 'PENDING'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_processing_items_action_check CHECK ((action = ANY (ARRAY['KEEP'::text, 'REMOVE'::text, 'INSERT'::text, 'REENCODE'::text, 'SKIP'::text, 'REVIEW'::text, 'QUARANTINE'::text, 'DELETE'::text]))),
+    CONSTRAINT resource_processing_items_after_sha256_check CHECK ((after_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_processing_items_before_sha256_check CHECK ((before_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_processing_items_scan_version_check CHECK ((scan_version > 0)),
+    CONSTRAINT resource_processing_items_status_check CHECK ((status = ANY (ARRAY['PENDING'::text, 'APPROVED'::text, 'REJECTED'::text, 'RUNNING'::text, 'SUCCEEDED'::text, 'FAILED'::text, 'SKIPPED'::text, 'CANCELLED'::text])))
+);
+
+CREATE TABLE public.resource_processing_jobs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    input_set_id uuid NOT NULL,
+    output_set_id uuid,
+    policy_id uuid NOT NULL,
+    policy_snapshot jsonb DEFAULT '{}'::jsonb NOT NULL,
+    transfer_task_source_type character varying(30) DEFAULT 'resource_processing'::character varying NOT NULL,
+    transfer_task_id character varying(128) NOT NULL,
+    state text DEFAULT 'QUEUED'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error_code text,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    scan_version_token text,
+    scan_result_snapshot jsonb,
+    CONSTRAINT resource_processing_jobs_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT resource_processing_jobs_check CHECK (((state <> 'READY'::text) OR (output_set_id IS NOT NULL))),
+    CONSTRAINT resource_processing_jobs_policy_snapshot_check CHECK ((jsonb_typeof(policy_snapshot) = 'object'::text)),
+    CONSTRAINT resource_processing_jobs_scan_result_snapshot_check CHECK (((scan_result_snapshot IS NULL) OR (jsonb_typeof(scan_result_snapshot) = 'object'::text))),
+    CONSTRAINT resource_processing_jobs_scan_snapshot_pair_check CHECK (((scan_version_token IS NULL) = (scan_result_snapshot IS NULL))),
+    CONSTRAINT resource_processing_jobs_scan_version_token_check CHECK (((scan_version_token IS NULL) OR (scan_version_token ~ '^sha256:[0-9a-f]{64}$'::text))),
+    CONSTRAINT resource_processing_jobs_state_check CHECK ((state = ANY (ARRAY['QUEUED'::text, 'RUNNING'::text, 'SCANNING'::text, 'WAITING_APPROVAL'::text, 'CLEANING'::text, 'INSERTING'::text, 'VERIFYING'::text, 'READY'::text, 'RETRY_WAITING'::text, 'FAILED'::text, 'PAUSED'::text, 'CANCELLED'::text]))),
+    CONSTRAINT resource_processing_jobs_transfer_task_id_check CHECK (((transfer_task_id)::text ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_processing_jobs_transfer_task_source_type_check CHECK (((transfer_task_source_type)::text = 'resource_processing'::text))
+);
+
+CREATE TABLE public.resource_processing_policies (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    clean_enabled boolean DEFAULT false NOT NULL,
+    clean_rules jsonb DEFAULT '{}'::jsonb NOT NULL,
+    insert_enabled boolean DEFAULT false NOT NULL,
+    insert_rules jsonb DEFAULT '{}'::jsonb NOT NULL,
+    review_required boolean DEFAULT true NOT NULL,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT resource_processing_policies_clean_rules_check CHECK ((jsonb_typeof(clean_rules) = 'object'::text)),
+    CONSTRAINT resource_processing_policies_insert_rules_check CHECK ((jsonb_typeof(insert_rules) = 'object'::text))
+);
+
+CREATE TABLE public.resource_publish_queue (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    source_id uuid NOT NULL,
+    external_key text NOT NULL,
+    idempotency_key text NOT NULL,
+    status text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    last_error text,
+    halo_resource_name text,
+    halo_article_name text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    CONSTRAINT resource_publish_queue_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT resource_publish_queue_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text])))
+);
+
+CREATE TABLE public.resource_raw_contents (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    source_id uuid NOT NULL,
+    external_key text NOT NULL,
+    content_type text,
+    title text,
+    body text,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    captured_at timestamp with time zone DEFAULT now() NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE public.resource_reviews (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    reviewer text,
+    action text NOT NULL,
+    from_status text,
+    to_status text NOT NULL,
+    changes jsonb DEFAULT '{}'::jsonb NOT NULL,
+    reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE public.resource_share_links (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    target_id uuid NOT NULL,
+    provider text NOT NULL,
+    share_id text NOT NULL,
+    share_url text NOT NULL,
+    extraction_code text,
+    share_revision text,
+    state text DEFAULT 'CHECKING'::text NOT NULL,
+    last_checked_at timestamp with time zone,
+    last_check_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    check_token uuid,
+    check_expires_at timestamp with time zone,
+    CONSTRAINT resource_share_links_check CHECK (((state <> 'READY'::text) OR (last_checked_at IS NOT NULL))),
+    CONSTRAINT resource_share_links_check1 CHECK (((state = 'REVOKED'::text) = (revoked_at IS NOT NULL))),
+    CONSTRAINT resource_share_links_share_id_check CHECK ((share_id ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_share_links_share_revision_check CHECK ((share_revision ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_share_links_share_url_check CHECK ((share_url ~ '[^[:space:]]'::text)),
+    CONSTRAINT resource_share_links_state_check CHECK ((state = ANY (ARRAY['CHECKING'::text, 'READY'::text, 'BROKEN'::text, 'EXPIRED'::text, 'REVOKED'::text, 'CHECK_FAILED'::text]))),
+    CONSTRAINT share_check_lease CHECK (((check_token IS NULL) = (check_expires_at IS NULL)))
+);
+
+CREATE TABLE public.resource_sources (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    name text NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    config jsonb DEFAULT '{}'::jsonb NOT NULL,
+    schedule text,
+    last_run_at timestamp with time zone,
+    last_error text,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
 CREATE TABLE public.schema_migrations (
     version bigint NOT NULL,
     name text NOT NULL,
@@ -356,9 +817,20 @@ CREATE TABLE public.telegram_channel_subscriptions (
     ad_filter_mode character varying(20) DEFAULT 'off'::character varying NOT NULL,
     file_filter_mode text DEFAULT 'all'::text NOT NULL,
     file_filter_types text[] DEFAULT '{}'::text[] NOT NULL,
+    image_min_width integer,
+    image_min_height integer,
+    resource_collection_enabled boolean DEFAULT false NOT NULL,
+    resource_parser_config jsonb DEFAULT '{}'::jsonb NOT NULL,
+    resource_last_message_id integer DEFAULT 0 NOT NULL,
+    resource_last_scan_at timestamp with time zone,
+    resource_last_success_at timestamp with time zone,
+    resource_last_error text,
+    resource_last_result jsonb,
+    resource_source_id uuid,
     CONSTRAINT telegram_subscription_ad_filter_mode_check CHECK (((ad_filter_mode)::text = ANY ((ARRAY['off'::character varying, 'conservative'::character varying, 'aggressive'::character varying])::text[]))),
     CONSTRAINT telegram_subscription_file_filter_mode_check CHECK ((file_filter_mode = ANY (ARRAY['all'::text, 'include'::text, 'exclude'::text]))),
     CONSTRAINT telegram_subscription_file_filter_types_check CHECK (((file_filter_types <@ ARRAY['images'::text, 'raw-images'::text, 'videos'::text, 'audio'::text, 'archives'::text, 'apps'::text, 'text'::text, 'word-docs'::text, 'pdfs'::text, 'spreadsheets'::text, 'presentations'::text, 'ebooks'::text, 'code'::text, 'fonts'::text, 'design'::text, 'torrents'::text, 'documents'::text, 'other'::text]) AND (array_position(file_filter_types, NULL::text) IS NULL) AND (((file_filter_mode = 'all'::text) AND (cardinality(file_filter_types) = 0)) OR ((file_filter_mode = ANY (ARRAY['include'::text, 'exclude'::text])) AND (cardinality(file_filter_types) > 0))))),
+    CONSTRAINT telegram_subscription_image_quality_check CHECK ((((image_min_width IS NULL) AND (image_min_height IS NULL)) OR ((image_min_width IS NOT NULL) AND (image_min_height IS NOT NULL) AND (image_min_width > 0) AND (image_min_height > 0)))),
     CONSTRAINT telegram_subscription_target_mode_check CHECK (((target_mode)::text = ANY ((ARRAY['follow_global'::character varying, 'fixed'::character varying])::text[])))
 );
 
@@ -673,6 +1145,150 @@ ALTER TABLE ONLY public.mcp_uploads
 ALTER TABLE ONLY public.oauth_pending_flows
     ADD CONSTRAINT oauth_pending_flows_pkey PRIMARY KEY (state_hash);
 
+ALTER TABLE ONLY public.resource_ad_insertion_items
+    ADD CONSTRAINT resource_ad_insertion_items_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_items
+    ADD CONSTRAINT resource_ad_insertion_items_plan_id_destination_path_key UNIQUE (plan_id, destination_path);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_idempotency_key_key UNIQUE (idempotency_key);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_job_id_key UNIQUE (job_id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_candidate_id_id_key UNIQUE (candidate_id, id);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_candidate_id_id_kind_key UNIQUE (candidate_id, id, kind);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_candidate_id_version_key UNIQUE (candidate_id, version);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_id_parent_set_id_key UNIQUE (id, parent_set_id);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_assets
+    ADD CONSTRAINT resource_assets_asset_set_id_id_key UNIQUE (asset_set_id, id);
+
+ALTER TABLE ONLY public.resource_assets
+    ADD CONSTRAINT resource_assets_asset_set_id_relative_path_key UNIQUE (asset_set_id, relative_path);
+
+ALTER TABLE ONLY public.resource_assets
+    ADD CONSTRAINT resource_assets_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_candidates
+    ADD CONSTRAINT resource_candidates_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_candidates
+    ADD CONSTRAINT resource_candidates_source_id_external_key_key UNIQUE (source_id, external_key);
+
+ALTER TABLE ONLY public.resource_distribution_files
+    ADD CONSTRAINT resource_distribution_files_pkey PRIMARY KEY (target_id, asset_id);
+
+ALTER TABLE ONLY public.resource_distribution_files
+    ADD CONSTRAINT resource_distribution_files_target_id_provider_item_id_key UNIQUE (target_id, provider_item_id);
+
+ALTER TABLE ONLY public.resource_distribution_files
+    ADD CONSTRAINT resource_distribution_files_transfer_operation_id_key UNIQUE (transfer_operation_id);
+
+ALTER TABLE ONLY public.resource_distribution_plans
+    ADD CONSTRAINT resource_distribution_plans_id_asset_kind_key UNIQUE (id, asset_kind);
+
+ALTER TABLE ONLY public.resource_distribution_plans
+    ADD CONSTRAINT resource_distribution_plans_idempotency_key_key UNIQUE (idempotency_key);
+
+ALTER TABLE ONLY public.resource_distribution_plans
+    ADD CONSTRAINT resource_distribution_plans_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_distribution_schedule
+    ADD CONSTRAINT resource_distribution_schedule_pkey PRIMARY KEY (account_id);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_id_provider_key UNIQUE (id, provider);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_plan_id_provider_storage_acco_key UNIQUE (plan_id, provider, storage_account_id, target_folder);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_share_operation_id_key UNIQUE (share_operation_id);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_transfer_operation_id_key UNIQUE (transfer_operation_id);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_transfer_task_id_key UNIQUE (transfer_task_id);
+
+ALTER TABLE ONLY public.resource_halo_publish_outbox
+    ADD CONSTRAINT resource_halo_publish_outbox_idempotency_key_key UNIQUE (idempotency_key);
+
+ALTER TABLE ONLY public.resource_halo_publish_outbox
+    ADD CONSTRAINT resource_halo_publish_outbox_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_manual_shares
+    ADD CONSTRAINT resource_manual_shares_pkey PRIMARY KEY (asset_set_id);
+
+ALTER TABLE ONLY public.resource_processing_items
+    ADD CONSTRAINT resource_processing_items_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_id_input_set_id_key UNIQUE (id, input_set_id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_id_output_set_id_key UNIQUE (id, output_set_id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_transfer_task_id_key UNIQUE (transfer_task_id);
+
+ALTER TABLE ONLY public.resource_processing_policies
+    ADD CONSTRAINT resource_processing_policies_candidate_id_id_key UNIQUE (candidate_id, id);
+
+ALTER TABLE ONLY public.resource_processing_policies
+    ADD CONSTRAINT resource_processing_policies_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_candidate_id_key UNIQUE (candidate_id);
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_idempotency_key_key UNIQUE (idempotency_key);
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_source_id_external_key_key UNIQUE (source_id, external_key);
+
+ALTER TABLE ONLY public.resource_raw_contents
+    ADD CONSTRAINT resource_raw_contents_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_raw_contents
+    ADD CONSTRAINT resource_raw_contents_source_id_external_key_key UNIQUE (source_id, external_key);
+
+ALTER TABLE ONLY public.resource_reviews
+    ADD CONSTRAINT resource_reviews_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_share_links
+    ADD CONSTRAINT resource_share_links_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_share_links
+    ADD CONSTRAINT resource_share_links_provider_share_id_share_revision_key UNIQUE NULLS NOT DISTINCT (provider, share_id, share_revision);
+
+ALTER TABLE ONLY public.resource_sources
+    ADD CONSTRAINT resource_sources_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY public.schema_migrations
     ADD CONSTRAINT schema_migrations_pkey PRIMARY KEY (version);
 
@@ -894,11 +1510,63 @@ CREATE INDEX mcp_media_links_expiry_idx ON public.mcp_media_links USING btree (e
 
 CREATE INDEX mcp_uploads_client_idx ON public.mcp_uploads USING btree (client_id, storage_id, created_at DESC);
 
+CREATE INDEX resource_ad_insertion_items_plan_idx ON public.resource_ad_insertion_items USING btree (plan_id, action, destination_path);
+
+CREATE INDEX resource_ad_insertion_plans_state_idx ON public.resource_ad_insertion_plans USING btree (state, updated_at);
+
+CREATE UNIQUE INDEX resource_asset_sets_current_idx ON public.resource_asset_sets USING btree (candidate_id) WHERE is_current;
+
+CREATE INDEX resource_assets_file_idx ON public.resource_assets USING btree (file_id) WHERE (file_id IS NOT NULL);
+
+CREATE INDEX resource_candidates_source_idx ON public.resource_candidates USING btree (source_id, updated_at DESC);
+
+CREATE INDEX resource_candidates_status_idx ON public.resource_candidates USING btree (status, updated_at DESC);
+
+CREATE INDEX resource_distribution_due_idx ON public.resource_distribution_targets USING btree (next_attempt_at, updated_at) WHERE (state <> ALL (ARRAY['READY'::text, 'BROKEN'::text, 'FAILED_FINAL'::text]));
+
+CREATE INDEX resource_distribution_plans_candidate_idx ON public.resource_distribution_plans USING btree (candidate_id, created_at DESC);
+
+CREATE INDEX resource_distribution_plans_state_idx ON public.resource_distribution_plans USING btree (state, updated_at);
+
+CREATE INDEX resource_distribution_targets_account_idx ON public.resource_distribution_targets USING btree (storage_account_id, state, updated_at);
+
+CREATE INDEX resource_distribution_targets_state_idx ON public.resource_distribution_targets USING btree (state, updated_at);
+
+CREATE INDEX resource_halo_publish_outbox_candidate_idx ON public.resource_halo_publish_outbox USING btree (candidate_id, created_at DESC);
+
+CREATE INDEX resource_halo_publish_outbox_claim_idx ON public.resource_halo_publish_outbox USING btree (available_at, created_at) WHERE (state = ANY (ARRAY['pending'::text, 'failed'::text, 'processing'::text]));
+
+CREATE INDEX resource_processing_items_scan_idx ON public.resource_processing_items USING btree (job_id, scan_version, status);
+
+CREATE INDEX resource_processing_jobs_scan_version_idx ON public.resource_processing_jobs USING btree (scan_version_token) WHERE (scan_version_token IS NOT NULL);
+
+CREATE INDEX resource_processing_jobs_state_idx ON public.resource_processing_jobs USING btree (state, updated_at);
+
+CREATE INDEX resource_publish_queue_status_idx ON public.resource_publish_queue USING btree (status, created_at);
+
+CREATE INDEX resource_raw_contents_source_idx ON public.resource_raw_contents USING btree (source_id, captured_at DESC);
+
+CREATE INDEX resource_reviews_candidate_idx ON public.resource_reviews USING btree (candidate_id, created_at DESC);
+
+CREATE INDEX resource_share_links_health_idx ON public.resource_share_links USING btree (state, last_checked_at);
+
+CREATE INDEX resource_share_links_target_idx ON public.resource_share_links USING btree (target_id, created_at DESC);
+
+CREATE INDEX resource_sources_enabled_idx ON public.resource_sources USING btree (enabled, kind, created_at DESC);
+
+CREATE INDEX telegram_channel_subscriptions_resource_idx ON public.telegram_channel_subscriptions USING btree (resource_collection_enabled, resource_last_message_id) WHERE (resource_collection_enabled = true);
+
 CREATE UNIQUE INDEX telegram_jobs_mcp_request_idx ON public.telegram_background_jobs USING btree (((params ->> 'mcpClientId'::text)), ((params ->> 'mcpRequestId'::text))) WHERE (params ? 'mcpClientId'::text);
 
 CREATE TRIGGER chunk_upload_sessions_updated_at BEFORE UPDATE ON public.chunk_upload_sessions FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
 
 CREATE TRIGGER files_updated_at BEFORE UPDATE ON public.files FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
+
+CREATE TRIGGER resource_asset_sets_immutable_trg BEFORE INSERT OR DELETE OR UPDATE ON public.resource_asset_sets FOR EACH ROW EXECUTE FUNCTION public.protect_ready_resource_asset_set();
+
+CREATE TRIGGER resource_assets_immutable_trg BEFORE INSERT OR DELETE OR UPDATE ON public.resource_assets FOR EACH ROW EXECUTE FUNCTION public.protect_ready_resource_assets();
+
+CREATE TRIGGER resource_halo_publish_snapshot_immutable_trg BEFORE UPDATE ON public.resource_halo_publish_outbox FOR EACH ROW EXECUTE FUNCTION public.protect_resource_halo_publish_snapshot();
 
 CREATE TRIGGER storage_account_cooldowns_updated_at BEFORE UPDATE ON public.storage_account_cooldowns FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
 
@@ -971,6 +1639,108 @@ ALTER TABLE ONLY public.mcp_requests
 ALTER TABLE ONLY public.mcp_uploads
     ADD CONSTRAINT mcp_uploads_client_id_fkey FOREIGN KEY (client_id) REFERENCES public.mcp_clients(id);
 
+ALTER TABLE ONLY public.resource_ad_insertion_items
+    ADD CONSTRAINT resource_ad_insertion_items_plan_id_fkey FOREIGN KEY (plan_id) REFERENCES public.resource_ad_insertion_plans(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_ad_insertion_items
+    ADD CONSTRAINT resource_ad_insertion_items_replaced_asset_id_fkey FOREIGN KEY (replaced_asset_id) REFERENCES public.resource_assets(id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_items
+    ADD CONSTRAINT resource_ad_insertion_items_source_asset_set_id_source_ass_fkey FOREIGN KEY (source_asset_set_id, source_asset_id) REFERENCES public.resource_assets(asset_set_id, id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_candidate_id_ad_asset_set_id_fkey FOREIGN KEY (candidate_id, ad_asset_set_id) REFERENCES public.resource_asset_sets(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_candidate_id_input_set_id_fkey FOREIGN KEY (candidate_id, input_set_id) REFERENCES public.resource_asset_sets(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_ad_insertion_plans
+    ADD CONSTRAINT resource_ad_insertion_plans_job_id_input_set_id_fkey FOREIGN KEY (job_id, input_set_id) REFERENCES public.resource_processing_jobs(id, input_set_id);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id);
+
+ALTER TABLE ONLY public.resource_asset_sets
+    ADD CONSTRAINT resource_asset_sets_candidate_id_parent_set_id_fkey FOREIGN KEY (candidate_id, parent_set_id) REFERENCES public.resource_asset_sets(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_assets
+    ADD CONSTRAINT resource_assets_asset_set_id_fkey FOREIGN KEY (asset_set_id) REFERENCES public.resource_asset_sets(id);
+
+ALTER TABLE ONLY public.resource_assets
+    ADD CONSTRAINT resource_assets_file_id_fkey FOREIGN KEY (file_id) REFERENCES public.files(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_candidates
+    ADD CONSTRAINT resource_candidates_raw_content_id_fkey FOREIGN KEY (raw_content_id) REFERENCES public.resource_raw_contents(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY public.resource_candidates
+    ADD CONSTRAINT resource_candidates_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id);
+
+ALTER TABLE ONLY public.resource_distribution_files
+    ADD CONSTRAINT resource_distribution_files_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.resource_assets(id);
+
+ALTER TABLE ONLY public.resource_distribution_files
+    ADD CONSTRAINT resource_distribution_files_target_id_fkey FOREIGN KEY (target_id) REFERENCES public.resource_distribution_targets(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_distribution_plans
+    ADD CONSTRAINT resource_distribution_plans_candidate_id_asset_set_id_asse_fkey FOREIGN KEY (candidate_id, asset_set_id, asset_kind) REFERENCES public.resource_asset_sets(candidate_id, id, kind);
+
+ALTER TABLE ONLY public.resource_distribution_schedule
+    ADD CONSTRAINT resource_distribution_schedule_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.storage_accounts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_plan_id_asset_kind_fkey FOREIGN KEY (plan_id, asset_kind) REFERENCES public.resource_distribution_plans(id, asset_kind) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_storage_account_id_fkey FOREIGN KEY (storage_account_id) REFERENCES public.storage_accounts(id);
+
+ALTER TABLE ONLY public.resource_distribution_targets
+    ADD CONSTRAINT resource_distribution_targets_transfer_task_source_type_tr_fkey FOREIGN KEY (transfer_task_source_type, transfer_task_id) REFERENCES public.transfer_tasks(source_type, id);
+
+ALTER TABLE ONLY public.resource_manual_shares
+    ADD CONSTRAINT resource_manual_shares_candidate_id_asset_set_id_fkey FOREIGN KEY (candidate_id, asset_set_id) REFERENCES public.resource_asset_sets(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_processing_items
+    ADD CONSTRAINT resource_processing_items_input_set_id_input_asset_id_fkey FOREIGN KEY (input_set_id, input_asset_id) REFERENCES public.resource_assets(asset_set_id, id);
+
+ALTER TABLE ONLY public.resource_processing_items
+    ADD CONSTRAINT resource_processing_items_job_id_input_set_id_fkey FOREIGN KEY (job_id, input_set_id) REFERENCES public.resource_processing_jobs(id, input_set_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_processing_items
+    ADD CONSTRAINT resource_processing_items_job_id_output_set_id_fkey FOREIGN KEY (job_id, output_set_id) REFERENCES public.resource_processing_jobs(id, output_set_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_processing_items
+    ADD CONSTRAINT resource_processing_items_output_set_id_output_asset_id_fkey FOREIGN KEY (output_set_id, output_asset_id) REFERENCES public.resource_assets(asset_set_id, id) MATCH FULL;
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_candidate_id_input_set_id_fkey FOREIGN KEY (candidate_id, input_set_id) REFERENCES public.resource_asset_sets(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_candidate_id_policy_id_fkey FOREIGN KEY (candidate_id, policy_id) REFERENCES public.resource_processing_policies(candidate_id, id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_output_set_id_input_set_id_fkey FOREIGN KEY (output_set_id, input_set_id) REFERENCES public.resource_asset_sets(id, parent_set_id);
+
+ALTER TABLE ONLY public.resource_processing_jobs
+    ADD CONSTRAINT resource_processing_jobs_transfer_task_source_type_transfe_fkey FOREIGN KEY (transfer_task_source_type, transfer_task_id) REFERENCES public.transfer_tasks(source_type, id);
+
+ALTER TABLE ONLY public.resource_processing_policies
+    ADD CONSTRAINT resource_processing_policies_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id);
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_publish_queue
+    ADD CONSTRAINT resource_publish_queue_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id);
+
+ALTER TABLE ONLY public.resource_raw_contents
+    ADD CONSTRAINT resource_raw_contents_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id);
+
+ALTER TABLE ONLY public.resource_reviews
+    ADD CONSTRAINT resource_reviews_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_share_links
+    ADD CONSTRAINT resource_share_links_target_id_provider_fkey FOREIGN KEY (target_id, provider) REFERENCES public.resource_distribution_targets(id, provider) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.storage_account_cooldowns
     ADD CONSTRAINT storage_account_cooldowns_storage_account_id_fkey FOREIGN KEY (storage_account_id) REFERENCES public.storage_accounts(id) ON DELETE CASCADE;
 
@@ -985,6 +1755,9 @@ ALTER TABLE ONLY public.telegram_background_jobs
 
 ALTER TABLE ONLY public.telegram_background_jobs
     ADD CONSTRAINT telegram_background_jobs_assigned_account_id_fkey FOREIGN KEY (assigned_account_id) REFERENCES public.telegram_user_accounts(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY public.telegram_channel_subscriptions
+    ADD CONSTRAINT telegram_channel_subscriptions_resource_source_id_fkey FOREIGN KEY (resource_source_id) REFERENCES public.resource_sources(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.telegram_channel_subscriptions
     ADD CONSTRAINT telegram_channel_subscriptions_target_account_id_fkey FOREIGN KEY (target_account_id) REFERENCES public.storage_accounts(id) ON DELETE RESTRICT;

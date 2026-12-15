@@ -504,7 +504,8 @@ export const remainingPages = {
         "label": "Account or bot",
         "placeholder": "For example: @seller_bot"
       },
-      "template": "Similar content"
+      "template": { "label": "Similar content" },
+      "other": { "label": "Other ({{kind}})" }
     },
     "dateUnavailable": "Unavailable",
     "errors": {
@@ -535,13 +536,23 @@ export const remainingPages = {
       "add": "Add subscription", "edit": "Subscription settings", "create": "Save and enable", "save": "Save settings", "saving": "Saving…",
       "source": "Channel username or link", "recipient": "Bot notification recipient", "recipientHint": "This user owns the subscription and receives notifications; this is not a downloader account.",
       "owner": "Subscription owner: {{userId}}", "noRecipients": "No authenticated users", "recipientRequired": "Allow this user to use the Bot, then complete /start authentication in a private Bot chat.",
-      "connectionSettings": "Telegram connection settings", "destination": "Storage destination", "followGlobal": "Follow system default storage", "local": "Local server storage",
-      "destinationHint": "A fixed destination does not follow system storage changes. Changes apply only to future sync jobs.", "destinationMissing": "Original storage unavailable; choose another destination",
-      "folder": "Destination folder", "folderPlaceholder": "Leave blank for default category folders", "folderHint": "Use a relative storage path, such as telegram/channel. Leave blank to use default category rules.",
+      "destinationHint": "A fixed destination does not follow system storage changes. Changes apply only to future sync jobs.",
       "useTemplate": "Use as template", "templateHint": "Using settings from {{name}}. Enter a new channel address.", "duplicateSource": "This recipient already subscribes to this channel. Choose another channel. The existing subscription was not changed.",
-      "filter": "Ad filtering mode", "createHint": "Syncs new messages only. Existing subscriptions resume from their saved position, without fetching history.",
+      "connectionSettings": "Telegram connection settings", "destination": "Save location", "followGlobal": "Follow system default storage (recommended)", "local": "Fixed server local storage",
+      "destinationHintFollowGlobal": "New download jobs use the storage selected in system settings. New jobs follow later changes, while existing jobs keep their original target.",
+      "destinationHintLocal": "Files are saved under /data/uploads on the server. In Docker deployments, this is the file-storage data volume.",
+      "destinationHintFixed": "Files always go to the selected cloud storage account. Later system-default changes do not move this subscription's new jobs.",
+      "destinationMissing": "Original storage unavailable; choose another destination",
+      "folder": "Destination folder", "folderPlaceholder": "Leave blank for automatic source folders", "folderHint": "Enter a relative folder, or leave blank to use telegram/channel/file-type, such as telegram/Bing Wallpaper/images.",
+      "backfillEnabled": "Automatically download existing files after creation",
+      "backfillDays": "How many recent days",
+      "backfillHint": "The subscription scans and downloads this history immediately, then keeps syncing new messages.",
+      "filter": "Ad filtering mode", "createHint": "Sync new messages and choose whether to download recent history. Existing subscriptions resume from their saved position.",
       "editHint": "Changes the destination and filters only. Sync progress and saved files stay unchanged.",
       "loadFailed": "Could not load subscription options", "saveFailed": "Could not save subscription settings", "currentDestination": "Save to: {{destination}} · {{folder}}"
+    },
+    "resourceCollection": {
+      "title": "Resource collection", "description": "Parse resource titles, types, and cloud-drive links from channel messages and create candidates for review.", "enabled": "Enable resource collection", "badge": "Collection enabled", "disabled": "Resource collection is off", "loading": "Loading resource collection status…", "loadFailed": "Could not load resource collection settings", "saveFailed": "Could not save resource collection settings", "status": "{{count}} candidates collected · Last scan {{date}}", "includeKeywords": "Include keywords", "excludeKeywords": "Exclude keywords", "keywordsPlaceholder": "Separate keywords with commas", "keywordsHint": "Leave blank to accept all keywords.", "resourceTypes": "Resource types", "resourceTypesHint": "Leave blank to collect all types.", "captureMedia": "Keep images or videos from messages as candidate media", "splitCatalogMessages": "Split catalog messages into multiple resources", "preserveUnknownLinks": "Keep links from unrecognized cloud drives", "types": { "影视": "Movies and shows", "游戏": "Games", "小说": "Books", "课程": "Courses", "软件": "Software", "通用资源": "General resources" }
     },
     "fileTypes": {
       "title": "Save / ignore file types", "description": "Applies only to future scans of this subscription. Saved files and existing download jobs are unchanged.",

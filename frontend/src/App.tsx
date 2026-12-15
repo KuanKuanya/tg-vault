@@ -8,6 +8,7 @@ import type { FolderData } from "./components/ui/FolderCard";
 import { Upload } from "./components/ui/icons";
 import { useTranslation } from "react-i18next";
 import type { FileTypeCategory } from "./components/ui/FileTypeFilter";
+import type { ImageQualityFilterValue } from "./components/ui/ImageQualityFilter";
 import type { NotificationType } from "./components/ui/Notification";
 import { fileApi, type BatchDeletePreview, type BatchDeleteResult, type ChunkUploadSession, type FileData, type FileQueryOptions, type StorageConfig, type StorageStats as StorageStatsType } from "./services/api";
 import { authService } from "./services/auth";
@@ -30,6 +31,7 @@ const FILE_RENDER_WINDOW_SIZE = 200;
 
 const AboutPage = lazy(() => import("./components/pages/AboutPage").then(module => ({ default: module.AboutPage })));
 const FilesPage = lazy(() => import("./components/pages/FilesPage").then(module => ({ default: module.FilesPage })));
+const ResourceCandidatesPage = lazy(() => import("./components/pages/ResourceCandidatesPage"));
 const DeleteAlert = lazy(() => import("./components/ui/DeleteAlert").then(module => ({ default: module.DeleteAlert })));
 const RenameModal = lazy(() => import("./components/ui/RenameModal").then(module => ({ default: module.RenameModal })));
 const MoveModal = lazy(() => import("./components/ui/MoveModal").then(module => ({ default: module.MoveModal })));
@@ -110,6 +112,9 @@ function App({ signOut, markUnauthenticated }: AppProps) {
     key: 'date',
     direction: 'desc'
   });
+  const [imageQuality, setImageQuality] = useState<ImageQualityFilterValue>('all');
+  const [preparingQualityDelete, setPreparingQualityDelete] = useState(false);
+  const showImageQuality = ['all', 'favorites', 'image', 'media'].includes(currentCategory);
 
   // 多选状态
   const [isSelectionMode, setIsSelectionMode] = useState(false);
@@ -203,7 +208,7 @@ function App({ signOut, markUnauthenticated }: AppProps) {
   const updateSearchQuery = useCallback((query: string) => {
     clearFileInteractionState();
     setSearchQuery(query);
-    if (!['upload', 'tasks', 'downloads', 'subscriptions', 'settings', 'mcp'].includes(currentCategory)) {
+    if (isFileCategory(currentCategory)) {
       window.history.replaceState({}, '', appRouteHref(routeForCategory(currentCategory, { folder: currentFolder, query, storage: browseStorage })));
     }
   }, [browseStorage, clearFileInteractionState, currentCategory, currentFolder]);
@@ -220,10 +225,11 @@ function App({ signOut, markUnauthenticated }: AppProps) {
       type: currentCategory === 'all' || currentCategory === 'favorites' ? undefined : currentCategory,
       folder: currentFolder,
       favorite: currentCategory === 'favorites' ? true : undefined,
+      quality: showImageQuality ? imageQuality : 'all',
       sort: sortConfig.key,
       direction: sortConfig.direction,
     };
-  }, [browseStorage, currentCategory, currentFolder, debouncedSearchQuery, sortConfig]);
+  }, [browseStorage, currentCategory, currentFolder, debouncedSearchQuery, sortConfig, imageQuality, showImageQuality]);
 
   const {
     files, folders: folderAggregations, hasMore: hasMoreFiles, loadingMore: loadingMoreFiles,
@@ -465,6 +471,28 @@ function App({ signOut, markUnauthenticated }: AppProps) {
   const deleteFolder = useCallback((name: string) => {
     void handleBatchDelete([], [name]);
   }, [handleBatchDelete]);
+
+  const handleDeleteLowQualityImages = async () => {
+    if (fileQuery?.quality !== 'low' || preparingQualityDelete || !storageConfig?.capabilities.userDelete) return;
+    try {
+      setPreparingQualityDelete(true);
+      const fileIds: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page = await fileApi.getFilesPage({ ...fileQuery, type: 'image', cursor, limit: 500 });
+        if (page.files.some(file => file.type !== 'image' || (Number(file.width) >= 1280 && Number(file.height) >= 720))) {
+          throw new Error(t('appCopy.deletePreviewFailed'));
+        }
+        fileIds.push(...page.files.map(file => file.id));
+        cursor = page.nextCursor;
+      } while (cursor);
+      await handleBatchDelete(fileIds, []);
+    } catch (error: unknown) {
+      setNotification({ show: true, message: errorMessage(error) || t('appCopy.deletePreviewFailed'), type: 'error' });
+    } finally {
+      setPreparingQualityDelete(false);
+    }
+  };
 
   // 切换收藏状态
   const handleToggleFavorite = useCallback(async (fileId: string) => {
@@ -730,6 +758,8 @@ function App({ signOut, markUnauthenticated }: AppProps) {
             <Suspense fallback={<LazyFallback />}>
               <SubscriptionCenter onUnauthorized={markUnauthenticated} />
             </Suspense>
+          ) : currentCategory === "resource-candidates" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceCandidatesPage /></Suspense>
           ) : currentCategory === "tasks" ? (
             <Suspense fallback={<LazyFallback />}>
               <TasksPage onUnauthorized={markUnauthenticated} onOpenUploads={() => uploads.setOpen(true)} onShowAllTasks={() => navigateRoute(routeForCategory('tasks'))} initialAccountId={taskAccountId} qbittorrentEnabled={qbConfig?.enabled === true}
@@ -761,7 +791,11 @@ function App({ signOut, markUnauthenticated }: AppProps) {
                 searchQuery={searchQuery}
                 onSearchChange={updateSearchQuery}
                 onFileTypeChange={handleFileTypeChange}
-                onClearFilter={() => navigateRoute(routeForCategory('all', { folder: currentFolder, storage: browseStorage }))}
+                imageQuality={showImageQuality ? imageQuality : undefined}
+                onImageQualityChange={value => { clearFileInteractionState(); setImageQuality(value); }}
+                onDeleteLowQuality={storageConfig?.capabilities.userDelete ? handleDeleteLowQualityImages : undefined}
+                qualityDeleteDisabled={loading || isStale || !!queryError || preparingQualityDelete || searchQuery !== debouncedSearchQuery}
+                onClearFilter={() => { setImageQuality('all'); navigateRoute(routeForCategory('all', { folder: currentFolder, storage: browseStorage })); }}
                 sortConfig={sortConfig}
                 onSort={key => setSortConfig(current => ({ key, direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc' }))}
                 viewMode={viewMode}

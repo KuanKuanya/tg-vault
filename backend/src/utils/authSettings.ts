@@ -248,11 +248,28 @@ export async function changeWebPasswordAndRevokeSessionsWithClient(
     const current = await client.query('SELECT value FROM system_settings WHERE key = $1 FOR UPDATE', [WEB_PASSWORD_KEY]);
     const storedHash = decryptSettingValue(WEB_PASSWORD_KEY, String(current.rows[0]?.value || ''));
     if (!(await verifySecret(currentPassword, storedHash))) throw new Error('当前密码不正确');
-    await client.query(
+    await replaceWebPassword(client, newPassword);
+}
+
+async function replaceWebPassword(client: WebPasswordChangeClient, newPassword: string) {
+    const result = await client.query(
         `UPDATE system_settings SET value = $2, updated_at = NOW() WHERE key = $1`,
         [WEB_PASSWORD_KEY, encryptSettingValue(WEB_PASSWORD_KEY, await hashSecret(newPassword))],
     );
+    if (result.rowCount !== 1) throw new Error('管理员尚未初始化');
     await client.query('DELETE FROM web_sessions');
+}
+
+export async function recoverWebPasswordFromConsole(client: WebPasswordChangeClient, newPassword: string) {
+    const error = validateWebPassword(newPassword);
+    if (error) throw new Error(error);
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('tg-vault:web-password-change'))`);
+    const current = await client.query('SELECT value FROM system_settings WHERE key = $1 FOR UPDATE', [WEB_PASSWORD_KEY]);
+    const stored = current.rows[0]?.value;
+    if (!stored) throw new Error('管理员尚未初始化');
+    const storedHash = decryptSettingValue(WEB_PASSWORD_KEY, stored);
+    if (await verifySecret(newPassword, storedHash)) throw new Error('新密码不能与当前密码相同');
+    await replaceWebPassword(client, newPassword);
 }
 
 export async function changeWebPasswordAndRevokeSessions(currentPassword: string, newPassword: string): Promise<void> {

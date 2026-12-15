@@ -41,10 +41,8 @@ services:
         condition: service_healthy
       db-migrate:
         condition: service_completed_successfully
-    environment: &backend-environment
-      - DATABASE_URL=postgresql://tgvault:${DB_PASSWORD_URI:-${DB_PASSWORD:?DB_PASSWORD is required}}@postgres:5432/tgvault
-      - DB_MIGRATION_LOCK_TIMEOUT_MS=${DB_MIGRATION_LOCK_TIMEOUT_MS:-10000}
-      - DB_MIGRATION_STATEMENT_TIMEOUT_MS=${DB_MIGRATION_STATEMENT_TIMEOUT_MS:-300000}
+    environment:
+      - &database-url DATABASE_URL=postgresql://tgvault:${DB_PASSWORD_URI:-${DB_PASSWORD:?DB_PASSWORD is required}}@postgres:5432/tgvault
       - PORT=${PORT:-51947}
       - NODE_ENV=production
       - TRUST_PROXY=${TRUST_PROXY:-loopback}
@@ -71,6 +69,10 @@ services:
       - AUTO_CLEANUP_ORPHANS=${AUTO_CLEANUP_ORPHANS:-true}
       - ORPHAN_CLEANUP_MIN_AGE_MS=${ORPHAN_CLEANUP_MIN_AGE_MS:-600000}
       - CORS_ORIGIN=${CORS_ORIGIN:-https://cloud.example.com}
+      - HALO_PUBLISH_ENABLED=${HALO_PUBLISH_ENABLED:-false}
+      - HALO_ORIGIN=${HALO_ORIGIN:-}
+      - HALO_PLATFORM_TOKEN=${HALO_PLATFORM_TOKEN:-}
+      - HALO_IMPORT_TOKEN=${HALO_IMPORT_TOKEN:-}
       - MCP_PUBLIC_URL=${MCP_PUBLIC_URL:-}
       - OAUTH_CALLBACK_BASE_URL=${OAUTH_CALLBACK_BASE_URL:-${VITE_API_URL:-https://api.example.com}}
       - OAUTH_FRONTEND_ORIGIN=${OAUTH_FRONTEND_ORIGIN:-${CORS_ORIGIN:-https://cloud.example.com}}
@@ -87,6 +89,12 @@ services:
       - TELEGRAM_REQUIRED=${TELEGRAM_REQUIRED:-false}
       - TELEGRAM_API_ID=${TELEGRAM_API_ID:-}
       - TELEGRAM_API_HASH=${TELEGRAM_API_HASH:-}
+      - TELEGRAM_PROXY_HOST=${TELEGRAM_PROXY_HOST:-}
+      - TELEGRAM_PROXY_PORT=${TELEGRAM_PROXY_PORT:-}
+      - TELEGRAM_PROXY_TYPE=${TELEGRAM_PROXY_TYPE:-socks5}
+      - TELEGRAM_PROXY_USERNAME=${TELEGRAM_PROXY_USERNAME:-}
+      - TELEGRAM_PROXY_PASSWORD=${TELEGRAM_PROXY_PASSWORD:-}
+      - TELEGRAM_PROXY_TIMEOUT_SECONDS=${TELEGRAM_PROXY_TIMEOUT_SECONDS:-8}
       - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
       - TELEGRAM_ALLOWED_SOURCES=${TELEGRAM_ALLOWED_SOURCES:-}
       - TELEGRAM_SOURCE_ALLOWLIST=${TELEGRAM_SOURCE_ALLOWLIST:-}
@@ -160,7 +168,10 @@ services:
     image: *backend-image
     pull_policy: always
     command: ["node", "dist/scripts/database.js", "migrate"]
-    environment: *backend-environment
+    environment:
+      - *database-url
+      - DB_MIGRATION_LOCK_TIMEOUT_MS=${DB_MIGRATION_LOCK_TIMEOUT_MS:-10000}
+      - DB_MIGRATION_STATEMENT_TIMEOUT_MS=${DB_MIGRATION_STATEMENT_TIMEOUT_MS:-300000}
     depends_on:
       postgres:
         condition: service_healthy

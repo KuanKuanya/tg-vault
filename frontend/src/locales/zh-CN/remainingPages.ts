@@ -504,7 +504,8 @@ export const remainingPages = {
         "label": "账号或机器人",
         "placeholder": "例如：@seller_bot"
       },
-      "template": "相似模板"
+      "template": { "label": "相似模板" },
+      "other": { "label": "其他（{{kind}}）" }
     },
     "dateUnavailable": "暂无",
     "errors": {
@@ -535,13 +536,23 @@ export const remainingPages = {
       "add": "新增订阅", "edit": "订阅配置", "create": "保存并启用", "save": "保存配置", "saving": "正在保存…",
       "source": "频道用户名或链接", "recipient": "Bot 通知接收用户", "recipientHint": "这是订阅归属和通知接收用户，不是下载器账号。",
       "owner": "订阅归属用户：{{userId}}", "noRecipients": "暂无已认证用户", "recipientRequired": "请先允许该用户使用 Bot，并在 Bot 私聊完成 /start 认证。",
-      "connectionSettings": "Telegram 连接设置", "destination": "保存存储", "followGlobal": "跟随系统默认存储", "local": "服务器本地存储",
-      "destinationHint": "固定存储不会随系统默认存储切换；修改仅影响后续创建的同步任务。", "destinationMissing": "原存储已不可用，请重新选择",
-      "folder": "保存目录", "folderPlaceholder": "留空使用默认分类目录", "folderHint": "填写存储内的相对目录，例如 telegram/频道名。留空沿用默认分类规则。",
+      "destinationHint": "固定存储不会随系统默认存储切换；修改仅影响后续创建的同步任务。",
       "useTemplate": "以此为模板", "templateHint": "沿用「{{name}}」的配置。请输入新频道地址。", "duplicateSource": "该通知用户已订阅此频道。请更换频道地址，已有订阅未修改。",
-      "filter": "广告过滤模式", "createHint": "新订阅只同步新消息；已有订阅从原进度恢复，不补历史。",
+      "connectionSettings": "Telegram 连接设置", "destination": "保存位置", "followGlobal": "跟随系统默认存储（推荐）", "local": "固定到服务器本地存储",
+      "destinationHintFollowGlobal": "新建下载任务使用系统设置中当前选中的存储。修改系统默认后，新任务跟随变化，已创建任务保持原目标。",
+      "destinationHintLocal": "文件保存到服务器本地的 /data/uploads。Docker 部署中对应 file-storage 数据卷。",
+      "destinationHintFixed": "文件始终保存到当前选中的云存储账户。修改系统默认后，这个订阅的新任务仍写入所选账户。",
+      "destinationMissing": "原存储已不可用，请重新选择",
+      "folder": "保存目录", "folderPlaceholder": "留空使用按来源自动分类", "folderHint": "填写存储内的相对目录；留空时自动保存为 telegram/频道名/文件类型，例如 telegram/必应壁纸/images。",
+      "backfillEnabled": "创建后自动下载历史文件",
+      "backfillDays": "下载最近多少天",
+      "backfillHint": "创建订阅后会立即扫描并自动下载这段时间内的文件。之后的新消息继续自动同步。",
+      "filter": "广告过滤模式", "createHint": "持续同步新消息，可选择是否补下载近期历史文件。已有订阅从原进度恢复。",
       "editHint": "仅调整保存位置和过滤规则；不重置进度，不移动已有文件。",
       "loadFailed": "加载订阅配置选项失败", "saveFailed": "保存订阅配置失败", "currentDestination": "保存到：{{destination}} · {{folder}}"
+    },
+    "resourceCollection": {
+      "title": "资源采集", "description": "从频道消息中解析资源标题、类型和网盘链接，生成资源候选供审核。", "enabled": "启用资源采集", "badge": "采集已启用", "disabled": "资源采集未启用", "loading": "正在加载资源采集状态…", "loadFailed": "获取资源采集配置失败", "saveFailed": "保存资源采集配置失败", "status": "已采集 {{count}} 个候选 · 最近扫描 {{date}}", "includeKeywords": "包含关键词", "excludeKeywords": "排除关键词", "keywordsPlaceholder": "多个关键词用逗号分隔", "keywordsHint": "留空表示不限制关键词。", "resourceTypes": "资源类型", "resourceTypesHint": "留空表示采集所有类型。", "captureMedia": "保存消息中的图片或视频作为候选媒体", "splitCatalogMessages": "拆分目录型消息中的多个资源", "preserveUnknownLinks": "保留未识别网盘链接", "types": { "影视": "影视", "游戏": "游戏", "小说": "小说", "课程": "课程", "软件": "软件", "通用资源": "通用资源" }
     },
     "fileTypes": {
       "title": "保存／忽略文件类型", "description": "仅影响当前订阅后续扫描的文件，不删除已保存文件，也不改变已有下载任务。",

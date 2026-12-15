@@ -1784,7 +1784,7 @@ async function processFileUpload(
                 fileName: file.fileName,
             }, storageRules);
             const chatIdForPath = queue?.chatId?.toString() || file.message.chatId?.toString() || 'unknown';
-            const storageFolder = file.folderOverride !== undefined
+            const storageFolder = file.folderOverride !== null && file.folderOverride !== undefined
                 ? file.folderOverride
                 : queue?.storageFolder !== undefined
                     ? queue.storageFolder

@@ -10,6 +10,7 @@ export type AppRoute =
     | { kind: 'tasks'; accountId: string | null; needsReplace: boolean }
     | { kind: 'subscriptions'; needsReplace: boolean }
     | { kind: 'mcp'; needsReplace: boolean }
+    | { kind: 'resource-candidates'; needsReplace: boolean }
     | { kind: 'settings'; section: SettingsSectionId; needsReplace: boolean };
 
 const CATEGORY_PATHS: Record<FileCategory, string> = {
@@ -52,6 +53,7 @@ export function parseAppRoute(location: Pick<Location, 'pathname' | 'search'>): 
     if (pathname === '/ai-access' || pathname === '/settings/mcp') {
         return { kind: 'mcp', needsReplace: pathname === '/settings/mcp' };
     }
+    if (pathname === '/resource-candidates') return { kind: 'resource-candidates', needsReplace: false };
     if (pathname.startsWith('/settings/')) {
         const section = SETTINGS_SECTIONS.find(item => item.id === pathname.slice('/settings/'.length));
         if (section) return { kind: 'settings', section: section.id, needsReplace: false };
@@ -72,6 +74,7 @@ export function appRouteHref(route: AppRoute): string {
     if (route.kind === 'settings') return `/settings/${route.section}`;
     if (route.kind === 'subscriptions') return '/subscriptions';
     if (route.kind === 'mcp') return '/ai-access';
+    if (route.kind === 'resource-candidates') return '/resource-candidates';
     const params = new URLSearchParams();
     if (route.folder) params.set('folder', route.folder);
     if (route.query) params.set('q', route.query);
@@ -87,6 +90,7 @@ export function routeForCategory(category: string, options: { folder?: string | 
     if (category === 'tasks') return { kind: 'tasks', accountId: null, needsReplace: false };
     if (category === 'subscriptions') return { kind: 'subscriptions', needsReplace: false };
     if (category === 'mcp') return { kind: 'mcp', needsReplace: false };
+    if (category === 'resource-candidates') return { kind: 'resource-candidates', needsReplace: false };
     if (category === 'settings') return routeForSettings('general');
     const safeCategory = isFileCategory(category) ? category : 'all';
     return filesRoute(safeCategory, options.folder ?? null, options.query ?? '', options.storage ?? null);

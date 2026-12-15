@@ -6,6 +6,7 @@ export const redesign = {
     "selectVisible": "选择当前可见项",
     "loadedFileCount": "已加载 {{count}} 个文件",
     "moveSingleOnly": "请选择一个文件或文件夹移动"
+    ,"quality": { "label": "图片画质", "all": "全部", "high": "高清（至少 1280×720）", "low": "低画质（低于 1280×720）", "deleteLoaded": "删除全部低画质图片" }
   },
   "tasks": {
     "table": {
@@ -27,6 +28,7 @@ export const redesign = {
       "notScheduled": "未安排",
       "cursor": "消息进度 #{{messageId}}"
     },
+    "imageQuality": { "title": "图片最低分辨率", "description": "只对图片生效，视频和其他文件不受影响。", "width": "最低宽度", "height": "最低高度", "hint": "留空表示不限制。填写 1280 和 720 后，低于任一尺寸的图片会跳过。" },
     "table": {
       "subscription": "订阅",
       "filter": "广告过滤",

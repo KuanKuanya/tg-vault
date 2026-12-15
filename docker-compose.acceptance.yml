@@ -1,0 +1,91 @@
+name: tg-vault-acceptance
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: acceptance
+      POSTGRES_DB: acceptance
+      POSTGRES_PASSWORD: local-acceptance-only
+    volumes:
+      - test-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, acceptance, -d, acceptance]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  db-migrate:
+    image: tg-vault-acceptance-backend:local
+    pull_policy: never
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &settings
+      DATABASE_URL: postgresql://acceptance:local-acceptance-only@postgres:5432/acceptance
+      NODE_ENV: production
+      PORT: '51947'
+      UPLOAD_DIR: /data/uploads
+      PREVIEW_DIR: /data/previews
+      THUMBNAIL_DIR: /data/thumbnails
+      CHUNK_DIR: /data/chunks
+      TG_VAULT_SECRET_DIR: /data/secrets
+      COOKIE_SECURE: 'false'
+      CORS_ORIGIN: http://127.0.0.1:47842
+      UPDATE_CHECK_ENABLED: 'false'
+      TELEGRAM_REQUIRED: 'false'
+    command: [node, dist/scripts/database.js, migrate]
+  backend:
+    image: tg-vault-acceptance-backend:local
+    build: ./backend
+    pull_policy: never
+    environment:
+      <<: *settings
+      DISTRIBUTION_ACCEPTANCE_DEMO: 'true'
+    volumes:
+      - test-data:/data
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:51947/readyz').then(response=>process.exit(response.ok ? 0 : 1))"]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+  frontend:
+    image: tg-vault-acceptance-frontend:local
+    build: ./frontend
+    pull_policy: never
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:47842:80'
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1/]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+  checks:
+    profiles: [tools]
+    image: tg-vault-acceptance-checks:local
+    build:
+      context: ./backend
+      target: builder
+    environment: *settings
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    command: [sh, -ec, 'npm run test:pan && npm run test:distribution-db']
+  demo:
+    profiles: [tools]
+    image: tg-vault-acceptance-checks:local
+    pull_policy: never
+    user: node
+    environment: *settings
+    volumes:
+      - test-data:/data
+    command: [node, --import, tsx, scripts/distribution-demo.ts]
+
+volumes:
+  test-db:
+  test-data:

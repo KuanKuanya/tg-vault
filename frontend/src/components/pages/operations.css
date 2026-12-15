@@ -16,7 +16,7 @@
   margin: 0 0 18px;
 }
 .op-page-heading :is(h1, p) { overflow-wrap: anywhere; }
-.op-page-heading > .op-actions { flex-shrink: 0; }
+.op-page-heading > .op-actions { flex: 0 0 auto; flex-shrink: 0; justify-content: flex-end; }
 .op-page-heading > div { min-width: 0; flex: 1; }
 .tv-operations .op-page-heading h1 { margin: 0; font-size: 26px; font-weight: 650; line-height: 1.2; letter-spacing: -.035em; }
 .op-page-heading p { max-width: 76ch; margin: 6px 0 0; color: hsl(var(--muted-foreground)); font-size: var(--tv-text-body); line-height: 1.6; }

@@ -3,6 +3,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { Raw } from 'telegram/events/index.js';
 import { getEffectiveTelegramBotConfig } from './telegramBotConfig.js';
 import { ownUserTransport } from './telegramUserTransport.js';
+import { getTelegramProxy } from './telegramProxy.js';
 import { telegramAccountRepository } from './telegramAccountRepository.js';
 import {
     TelegramMultiAccountLoginFlows,
@@ -35,6 +36,7 @@ async function getCredentials(): Promise<TelegramLoginCredentials | null> {
 
 function makeClient(credentials: TelegramLoginCredentials): TelegramClient {
     return ownUserTransport(new TelegramClient(new StringSession(''), credentials.apiId, credentials.apiHash, {
+        proxy: getTelegramProxy(),
         connectionRetries: 1,
         retryDelay: 0,
         useWSS: false,

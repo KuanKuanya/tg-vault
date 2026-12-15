@@ -172,6 +172,41 @@ export const TELEGRAM_SUBSCRIPTION_FILE_TYPES = [
 export type TelegramSubscriptionFileType = typeof TELEGRAM_SUBSCRIPTION_FILE_TYPES[number];
 export type TelegramSubscriptionFileFilterMode = 'all' | 'include' | 'exclude';
 
+export const TELEGRAM_RESOURCE_TYPES = ['影视', '游戏', '小说', '课程', '软件', '通用资源'] as const;
+export type TelegramResourceType = typeof TELEGRAM_RESOURCE_TYPES[number];
+
+export interface TelegramResourceCollectionConfig {
+    enabled: boolean;
+    parserProfile: 'auto';
+    includeKeywords: string[];
+    excludeKeywords: string[];
+    resourceTypes: TelegramResourceType[];
+    captureMedia: boolean;
+    splitCatalogMessages: boolean;
+    preserveUnknownLinks: boolean;
+}
+
+export interface TelegramResourceCollectionResult {
+    status?: string;
+    candidates?: number;
+    messages?: number;
+    skipped?: number;
+    failed?: number;
+    [key: string]: unknown;
+}
+
+export interface TelegramResourceCollectionState {
+    enabled: boolean;
+    config: TelegramResourceCollectionConfig;
+    sourceId: string | null;
+    sourceName: string | null;
+    lastMessageId: number;
+    lastScanAt: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    lastResult: TelegramResourceCollectionResult | null;
+}
+
 export interface TelegramSubscription {
     id: string;
     user_id: string;
@@ -195,7 +230,14 @@ export interface TelegramSubscription {
     ad_filter_mode: TelegramAdFilterMode;
     file_filter_mode: TelegramSubscriptionFileFilterMode;
     file_filter_types: TelegramSubscriptionFileType[];
+    image_min_width: number | null;
+    image_min_height: number | null;
     ad_stats: { blocked_count: number; review_count: number; reviewed_count: number };
+    resource_collection_enabled?: boolean;
+    resource_last_scan_at?: string | null;
+    resource_last_message_id?: number;
+    resource_last_error?: string | null;
+    resource_last_result?: TelegramResourceCollectionResult | null;
     created_at: string;
     updated_at: string;
 }
@@ -208,12 +250,15 @@ export interface TelegramSubscriptionConfig {
     adFilterMode: TelegramAdFilterMode;
     fileFilterMode: TelegramSubscriptionFileFilterMode;
     fileFilterTypes: TelegramSubscriptionFileType[];
+    imageMinWidth: number | null;
+    imageMinHeight: number | null;
 }
 
 export interface TelegramSubscriptionCreate extends TelegramSubscriptionConfig {
     createOnly?: boolean;
     source: string;
     userId: string;
+    backfillDays?: number | null;
 }
 
 export interface TelegramSubscriptionList {
@@ -495,6 +540,7 @@ export interface FileQueryOptions {
     type?: 'image' | 'video' | 'audio' | 'document' | 'other' | 'media';
     folder?: string | null;
     favorite?: boolean;
+    quality?: 'all' | 'low' | 'high';
     sort?: 'name' | 'date';
     direction?: 'asc' | 'desc';
     signal?: AbortSignal;

@@ -6,6 +6,7 @@ import type { IterDownloadFunction, DownloadMediaInterface } from 'telegram/clie
 import { ownUserTransport, withUserTransportSignal } from './telegramUserTransport.js';
 import { decodeTelegramValue, encodeTelegramValue, parseWorkerRequest, telegramWorkerError, type WorkerResponse } from './telegramWorkerProtocol.js';
 import { createTelegramDownloadIterator } from './telegramFileDownload.js';
+import { getTelegramProxy } from './telegramProxy.js';
 
 import { isRecord } from '../utils/typeGuards.js';
 function requestArgument(value: unknown): value is Api.AnyRequest {
@@ -58,6 +59,7 @@ process.on('message', (raw: unknown) => {
             const [session, apiId, apiHash, accountId] = args;
             if (client || typeof session !== 'string' || typeof apiId !== 'number' || typeof apiHash !== 'string' || typeof accountId !== 'string') throw new Error('TELEGRAM_WORKER_INVALID_INITIALIZATION');
             client = ownUserTransport(new TelegramClient(new StringSession(session), apiId, apiHash, {
+                proxy: getTelegramProxy(),
                 connectionRetries: 1, reconnectRetries: 0, requestRetries: 2, downloadRetries: 1,
                 retryDelay: 0, useWSS: false, floodSleepThreshold: 0,
                 deviceModel: 'TG Vault User Downloader', systemVersion: '1.0.0', appVersion: '1.0.0',
@@ -101,7 +103,10 @@ process.on('message', (raw: unknown) => {
                     if (!(message instanceof Api.Message) || !isRecord(options) || typeof options.outputFile !== 'string') throw new Error('TELEGRAM_WORKER_INVALID_PHOTO_DOWNLOAD');
                     const file = await open(options.outputFile, 'w');
                     try {
-                        const params: DownloadMediaInterface = { outputFile: { write: (chunk: Buffer) => file.writeFile(chunk) } };
+                        const params: DownloadMediaInterface = {
+                            outputFile: { write: (chunk: Buffer) => file.writeFile(chunk) },
+                            thumb: typeof options.thumb === 'number' && Number.isInteger(options.thumb) ? options.thumb : undefined,
+                        };
                         await client.downloadMedia(message, { ...params,
                             progressCallback: async (downloaded, total) => {
                                 controller.signal.throwIfAborted();

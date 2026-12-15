@@ -7,6 +7,7 @@ export const redesign = {
     "loadedFileCount_one": "{{count}} file loaded",
     "loadedFileCount_other": "{{count}} files loaded",
     "moveSingleOnly": "Select one file or folder to move"
+    ,"quality": { "label": "Image quality", "all": "All", "high": "High (at least 1280×720)", "low": "Low (below 1280×720)", "deleteLoaded": "Delete all low-quality images" }
   },
   "tasks": {
     "table": {
@@ -28,6 +29,7 @@ export const redesign = {
       "notScheduled": "Not scheduled",
       "cursor": "Message progress #{{messageId}}"
     },
+    "imageQuality": { "title": "Minimum image resolution", "description": "Applies to images only. Videos and other files are unaffected.", "width": "Minimum width", "height": "Minimum height", "hint": "Leave both blank for no limit. Images below either dimension are skipped." },
     "table": {
       "subscription": "Subscription",
       "filter": "Ad filter",

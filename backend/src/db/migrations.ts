@@ -17,7 +17,7 @@ export interface DatabaseStatus {
     current: boolean;
 }
 export interface MigrationInputs { baseline: string; migrations: MigrationFile[]; }
-export function checksum(sql: string): string { return createHash('sha256').update(sql).digest('hex'); }
+export function checksum(sql: string): string { return createHash('sha256').update(sql.replace(/\r\n/g, '\n')).digest('hex'); }
 
 export async function loadMigrationInputs(assets = DATABASE_ASSETS): Promise<MigrationInputs> {
     const baseline = await readFile(new URL('baseline.sql', assets), 'utf8');

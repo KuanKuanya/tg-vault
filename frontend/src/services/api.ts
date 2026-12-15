@@ -46,6 +46,8 @@ import type {
     TelegramSubscriptionList,
     TelegramSubscriptionConfig,
     TelegramSubscriptionCreate,
+    TelegramResourceCollectionConfig,
+    TelegramResourceCollectionState,
     TelegramPermissionCheckResult,
     TelegramUserAccountStatus,
     TelegramUserAccountsOverview,
@@ -73,6 +75,7 @@ function fileQueryParams(options: FileQueryOptions) {
     if (options.type) params.set('type', options.type);
     if (options.folder !== undefined) params.set('folder', options.folder || '');
     if (options.favorite !== undefined) params.set('favorite', String(options.favorite));
+    if (options.quality && options.quality !== 'all') params.set('quality', options.quality);
     if (options.sort) params.set('sort', options.sort);
     if (options.direction) params.set('direction', options.direction);
     return params;
@@ -333,7 +336,23 @@ class FileAPI {
         return (await response.json()).subscription;
     }
 
-    async updateSubscriptionFileTypes(subscriptionId: string, input: Pick<TelegramSubscriptionConfig, 'fileFilterMode' | 'fileFilterTypes'>): Promise<TelegramSubscription> {
+    async getSubscriptionResourceCollection(subscriptionId: string): Promise<TelegramResourceCollectionState> {
+        const response = await apiRequest(`${API_BASE}/api/subscriptions/${encodeURIComponent(subscriptionId)}/resource-collection`, { credentials: 'include', headers: getHeaders() });
+        if (!response.ok) throw await apiActionErrorFromResponse(response, tr('subscriptionCenter.resourceCollection.loadFailed'));
+        const body = await response.json();
+        return body.resourceCollection || body.collection || body;
+    }
+
+    async updateSubscriptionResourceCollection(subscriptionId: string, input: TelegramResourceCollectionConfig): Promise<TelegramResourceCollectionState> {
+        const response = await apiRequest(`${API_BASE}/api/subscriptions/${encodeURIComponent(subscriptionId)}/resource-collection`, {
+            credentials: 'include', method: 'PUT', headers: getHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(input),
+        });
+        if (!response.ok) throw await apiActionErrorFromResponse(response, tr('subscriptionCenter.resourceCollection.saveFailed'));
+        const body = await response.json();
+        return body.resourceCollection || body.collection || body;
+    }
+
+    async updateSubscriptionFileTypes(subscriptionId: string, input: Pick<TelegramSubscriptionConfig, 'fileFilterMode' | 'fileFilterTypes' | 'imageMinWidth' | 'imageMinHeight'>): Promise<TelegramSubscription> {
         const response = await apiRequest(`${API_BASE}/api/subscriptions/${encodeURIComponent(subscriptionId)}/file-types`, {
             credentials: 'include', method: 'PATCH', headers: getHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(input),
         });

@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import test from 'node:test';
+import { withEmptyDatabase } from './scratchDatabase.js';
+import { databaseStatus, DATABASE_ASSETS, migrateDatabase } from './migrations.js';
+
+const fingerprint = `sha256:${'a'.repeat(64)}`;
+
+test('empty-database snapshot bootstrap includes every migration and resource distribution table', async () => {
+    await withEmptyDatabase(async database => {
+        const status = await migrateDatabase(database);
+        assert.equal(status.current, true);
+        assert.equal(status.applied.at(-1)?.version, '2026121505');
+        const result = await database.query(`SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name LIKE 'resource_%'
+            ORDER BY table_name`);
+        assert.deepEqual(result.rows.map(row => row.table_name), [
+            'resource_ad_insertion_items', 'resource_ad_insertion_plans', 'resource_asset_sets', 'resource_assets', 'resource_candidates',
+            'resource_distribution_files', 'resource_distribution_plans', 'resource_distribution_schedule',
+            'resource_distribution_targets', 'resource_halo_publish_outbox', 'resource_manual_shares', 'resource_processing_items', 'resource_processing_jobs',
+            'resource_processing_policies', 'resource_publish_queue', 'resource_raw_contents',
+            'resource_reviews', 'resource_share_links', 'resource_sources',
+        ]);
+        assert.equal((await migrateDatabase(database)).current, true);
+    });
+});
+
+test('asset immutability, candidate lineage, task keys and publication constraints hold in PostgreSQL', async () => {
+    await withEmptyDatabase(async scratch => {
+        await migrateDatabase(scratch, { replay: true });
+            const source = (await scratch.query(`INSERT INTO resource_sources (kind, name) VALUES ('test', 'source') RETURNING id`)).rows[0].id;
+            const candidate = (await scratch.query(`INSERT INTO resource_candidates (source_id, external_key, title, status)
+                VALUES ($1, 'fixture', 'Fixture', 'approved') RETURNING id`, [source])).rows[0].id;
+            const account = (await scratch.query(`INSERT INTO storage_accounts (type, name, config)
+                VALUES ('baidu', 'test', '{}'::jsonb) RETURNING id`)).rows[0].id;
+            const transferId = 'resource-distribution:test';
+            await scratch.query(`INSERT INTO transfer_tasks (source_type, id, kind, title, status) VALUES
+                ('resource_distribution', $1, 'resource', 'Fixture', 'pending'),
+                ('resource_processing', 'resource-processing:test', 'resource', 'Fixture', 'pending')`, [transferId]);
+            const fileId = (await scratch.query(`INSERT INTO files (name, stored_name, type, size, path)
+                VALUES ('fixture.txt', 'fixture.txt', 'document', 3, 'fixture.txt') RETURNING id`)).rows[0].id;
+            await assert.rejects(scratch.query(`INSERT INTO resource_asset_sets
+                (candidate_id, kind, version, content_fingerprint, status, is_current)
+                VALUES ($1, 'ORIGINAL', 1, $2, 'READY', true)`, [candidate, fingerprint]));
+            const originalId = (await scratch.query(`INSERT INTO resource_asset_sets
+                (candidate_id, kind, version, content_fingerprint, status, is_current)
+                VALUES ($1, 'ORIGINAL', 1, $2, 'BUILDING', false) RETURNING id`, [candidate, fingerprint])).rows[0].id;
+            const originalAssetId = (await scratch.query(`INSERT INTO resource_assets
+                (asset_set_id, file_id, relative_path, file_name, size_bytes, sha256)
+                VALUES ($1, $2, 'fixture.txt', 'fixture.txt', 3, $3) RETURNING id`,
+            [originalId, fileId, 'a'.repeat(64)])).rows[0].id;
+            await scratch.query(`UPDATE resource_asset_sets SET status = 'READY', is_current = true WHERE id = $1`, [originalId]);
+            const derivedId = (await scratch.query(`INSERT INTO resource_asset_sets
+                (candidate_id, parent_set_id, kind, version, content_fingerprint)
+                VALUES ($1, $2, 'CLEANED', 2, $3) RETURNING id`, [candidate, originalId, fingerprint])).rows[0].id;
+            await assert.rejects(scratch.query(`UPDATE resource_asset_sets SET status = 'READY' WHERE id = $1`, [derivedId]));
+            await assert.rejects(scratch.query(`INSERT INTO resource_asset_sets
+                (candidate_id, parent_set_id, kind, version, content_fingerprint)
+                VALUES ($1, $2, 'BRANDED', 3, $3)`, [source, originalId, fingerprint]));
+            await assert.rejects(scratch.query(`UPDATE resource_assets SET file_name = 'changed.txt' WHERE id = $1`, [originalAssetId]));
+            await assert.rejects(scratch.query(`INSERT INTO resource_assets (asset_set_id, relative_path, file_name)
+                VALUES ($1, 'extra.txt', 'extra.txt')`, [originalId]));
+            await assert.rejects(scratch.query(`DELETE FROM files WHERE id = $1`, [fileId]));
+            const policyId = (await scratch.query(`INSERT INTO resource_processing_policies (candidate_id)
+                VALUES ($1) RETURNING id`, [candidate])).rows[0].id;
+            const jobId = (await scratch.query(`INSERT INTO resource_processing_jobs
+                (candidate_id, input_set_id, output_set_id, policy_id, transfer_task_id, policy_snapshot)
+                VALUES ($1, $2, $3, $4, 'resource-processing:test', '{"cleanEnabled":false}'::jsonb) RETURNING id`,
+            [candidate, originalId, derivedId, policyId])).rows[0].id;
+            const outputAssetId = (await scratch.query(`INSERT INTO resource_assets
+                (asset_set_id, relative_path, file_name, size_bytes, sha256)
+                VALUES ($1, 'fixture.txt', 'fixture.txt', 3, $2) RETURNING id`,
+            [derivedId, 'a'.repeat(64)])).rows[0].id;
+            await scratch.query(`UPDATE resource_asset_sets SET status = 'READY' WHERE id = $1`, [derivedId]);
+            await scratch.query(`INSERT INTO resource_processing_items
+                (job_id, input_set_id, input_asset_id, output_set_id, output_asset_id, action, status)
+                VALUES ($1, $2, $3, $4, $5, 'KEEP', 'SUCCEEDED')`,
+            [jobId, originalId, originalAssetId, derivedId, outputAssetId]);
+            const planId = (await scratch.query(`INSERT INTO resource_distribution_plans
+                (candidate_id, asset_set_id, idempotency_key, state)
+                VALUES ($1, $2, 'plan-key', 'QUEUED') RETURNING id`, [candidate, originalId])).rows[0].id;
+            const targetId = (await scratch.query(`INSERT INTO resource_distribution_targets
+                (plan_id, provider, storage_account_id, target_folder, transfer_mode, transfer_task_id)
+                VALUES ($1, 'baidu', $2, '/fixture', 'REMOTE_COPY', $3) RETURNING id`,
+            [planId, account, transferId])).rows[0].id;
+            await assert.rejects(scratch.query(`UPDATE resource_asset_sets SET content_fingerprint = $2 WHERE id = $1`,
+                [originalId, `sha256:${'b'.repeat(64)}`]));
+            await assert.rejects(scratch.query(`INSERT INTO resource_distribution_targets
+                (plan_id, provider, storage_account_id, target_folder, transfer_mode, transfer_task_id, state)
+                VALUES ($1, 'baidu', $2, '/missing', 'REMOTE_COPY', 'missing-task', 'READY')`, [planId, account]));
+            await assert.rejects(scratch.query(`INSERT INTO resource_share_links
+                (target_id, provider, share_id, share_url, state) VALUES ($1, 'baidu', 'share', 'https://example.invalid/s', 'READY')`, [targetId]));
+            await scratch.query(`INSERT INTO resource_share_links
+                (target_id, provider, share_id, share_url, state, last_checked_at)
+                VALUES ($1, 'baidu', 'share', 'https://example.invalid/s', 'READY', now())`, [targetId]);
+            await assert.rejects(scratch.query(`INSERT INTO resource_share_links
+                (target_id, provider, share_id, share_url, state, last_checked_at)
+                VALUES ($1, 'baidu', 'share', 'https://example.invalid/duplicate', 'READY', now())`, [targetId]));
+            await scratch.query(`INSERT INTO resource_share_links
+                (target_id, provider, share_id, share_url, state, revoked_at)
+                VALUES ($1, 'baidu', 'share-2', 'https://example.invalid/s2', 'REVOKED', now())`, [targetId]);
+    });
+});
+
+test('an older image cannot inspect a database after a newer migration is applied', async () => {
+    await withEmptyDatabase(async database => {
+        await migrateDatabase(database, { replay: true });
+        const directory = await mkdtemp(join(tmpdir(), 'tgvault-old-image-'));
+        const assets = new URL(`${pathToFileURL(directory).href}/`);
+        try {
+            const migrationsDirectory = new URL('migrations/', assets);
+            await mkdir(migrationsDirectory);
+            await copyFile(new URL('baseline.sql', DATABASE_ASSETS), new URL('baseline.sql', assets));
+            const names = await readdir(new URL('migrations/', DATABASE_ASSETS));
+            for (const name of names.filter(name => name !== '2026121401_resource_distribution.sql')) {
+                await copyFile(new URL(`migrations/${name}`, DATABASE_ASSETS), new URL(`migrations/${name}`, assets));
+            }
+            await assert.rejects(databaseStatus(database, assets), /Database contains unknown\/newer migration 2026121401/);
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    });
+});

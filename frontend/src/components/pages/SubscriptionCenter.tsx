@@ -12,6 +12,7 @@ import type {
     TelegramAdRule,
     TelegramAdRuleAction,
     TelegramAdRuleKind,
+    TelegramResourceCollectionState,
     TelegramSubscription,
 } from '../../services/apiTypes';
 import { cn } from '../../lib/utils';
@@ -99,6 +100,9 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
     const mutationLock = useRef(false);
     const [deleteTarget, setDeleteTarget] = useState<TelegramSubscription | null>(null);
     const [editor, setEditor] = useState<{ target: TelegramSubscription | null; template?: TelegramSubscription } | null>(null);
+    const [resourceCollection, setResourceCollection] = useState<TelegramResourceCollectionState | null>(null);
+    const [resourceCollectionLoading, setResourceCollectionLoading] = useState(false);
+    const [resourceCollectionFailed, setResourceCollectionFailed] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const selected = subscriptions.find(item => item.id === selectedId) || null;
 
@@ -122,6 +126,23 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
     const decisionKey = `${selectedId}:${decisionFilter}:${decisionPage}:${tab}`;
     const rulesReady = !!selectedId && rulesScope === selectedId && !rulesLoading;
     const decisionsReady = !!selectedId && decisionsScope === decisionKey && !decisionsLoading;
+
+    useEffect(() => {
+        setResourceCollection(null);
+        if (!selectedId) { setResourceCollectionLoading(false); return; }
+        let live = true;
+        setResourceCollectionLoading(true); setResourceCollectionFailed(false);
+        void fileApi.getSubscriptionResourceCollection(selectedId).then(result => {
+            if (live) setResourceCollection(result);
+        }).catch(caught => {
+            if (!live) return;
+            if (isUnauthorizedError(caught)) onUnauthorized?.();
+            setResourceCollectionFailed(true);
+        }).finally(() => {
+            if (live) setResourceCollectionLoading(false);
+        });
+        return () => { live = false; };
+    }, [selectedId, subscriptions, onUnauthorized]);
 
     const selectChannel = (id: string) => {
         if (saving || directoryLoading || id === selectedId) return;
@@ -227,11 +248,11 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
         finally { mutationLock.current = false; setSaving(false); }
     };
 
-    const updateFileTypes = async (mode: TelegramSubscription['file_filter_mode'], types: TelegramSubscription['file_filter_types']) => {
+    const updateFileTypes = async (mode: TelegramSubscription['file_filter_mode'], types: TelegramSubscription['file_filter_types'], imageMinWidth: number | null, imageMinHeight: number | null) => {
         if (!selected || mutationLock.current || saving || directoryLoading) return;
         mutationLock.current = true; setSaving(true); setError(null);
         try {
-            await fileApi.updateSubscriptionFileTypes(selected.id, { fileFilterMode: mode, fileFilterTypes: types });
+            await fileApi.updateSubscriptionFileTypes(selected.id, { fileFilterMode: mode, fileFilterTypes: types, imageMinWidth, imageMinHeight });
             await loadSubscriptions();
         } catch (caught) { handleError(caught, t('subscriptionCenter.fileTypes.saveFailed')); }
         finally { mutationLock.current = false; setSaving(false); }
@@ -330,6 +351,7 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
                                     <span className={cn('op-badge', item.enabled ? 'op-badge--success' : 'op-badge--muted')}>{t(item.enabled ? 'subscriptionCenter.subscription.enabled' : 'subscriptionCenter.subscription.disabled')}</span>
                                     {item.last_error && <span className="op-badge op-badge--danger">{t('subscriptionCenter.sync.issue')}</span>}
                                     <span className={cn('op-badge', modeTone(item.ad_filter_mode))}>{t(MODES.find(mode => mode.value === item.ad_filter_mode)?.labelKey || 'subscriptionCenter.filterModes.off.label')}</span>
+                                    {item.resource_collection_enabled && <span className="op-badge op-badge--info">{t('subscriptionCenter.resourceCollection.badge')}</span>}
                                 </span>
                                 <span className="op-channel-counts"><span>{t('subscriptionCenter.subscription.blocked', { count: item.ad_stats?.blocked_count || 0 })}</span><span>{t('subscriptionCenter.subscription.review', { count: item.ad_stats?.review_count || 0 })}</span></span>
                             </button>)}
@@ -339,6 +361,8 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
 
                     {selected && <div className="op-channel-workspace">
                         <header className="op-current-channel"><h2>{selected.title || selected.source}</h2><p className="op-help">{selected.source_original || selected.source}</p></header>
+                        <p className="op-help">{resourceCollectionLoading ? t('subscriptionCenter.resourceCollection.loading') : resourceCollectionFailed ? t('subscriptionCenter.resourceCollection.loadFailed') : resourceCollection?.enabled ? t('subscriptionCenter.resourceCollection.status', { count: resourceCollection.lastResult?.candidates || 0, date: dateLabel(resourceCollection.lastScanAt, locale, t('subscriptionCenter.dateUnavailable')) }) : t('subscriptionCenter.resourceCollection.disabled')}</p>
+                        {resourceCollection?.lastError && <p className="op-notice op-notice--danger" role="alert">{resourceCollection.lastError}</p>}
                         <section className="tv-panel op-panel" aria-label={selected.title || selected.source}>
                             <section className="op-subscription-health" aria-labelledby="subscription-sync-title">
                                 <div className="op-subscription-health-heading">
@@ -369,7 +393,7 @@ export function SubscriptionCenter({ onUnauthorized }: SubscriptionCenterProps) 
                             <button type="button" disabled={saving || directoryLoading} aria-pressed={tab === 'records'} onClick={() => setTab('records')} className={cn(tab === 'records' && 'is-active')}><ShieldCheck className="h-4 w-4" />{t('subscriptionCenter.tabs.records')}</button>
                         </nav>
                         {tab === 'subscriptions' ? <div className="op-subscription-settings">
-                        <SubscriptionFileTypeSettings key={`${selected.id}:${selected.file_filter_mode}:${selected.file_filter_types.join(',')}`} subscription={selected} disabled={saving || directoryLoading} onSave={updateFileTypes} />
+                        <SubscriptionFileTypeSettings key={`${selected.id}:${selected.file_filter_mode}:${selected.file_filter_types.join(',')}:${selected.image_min_width}:${selected.image_min_height}`} subscription={selected} disabled={saving || directoryLoading} onSave={updateFileTypes} />
                         <section className="tv-panel op-panel">
                             <div className="op-section-heading">
                                 <div><h2 className="op-break">{audit.channelSettings}</h2><p>{t('subscriptionCenter.sync.cursor', { messageId: selected.last_message_id })}</p></div>
