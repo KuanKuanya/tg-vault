@@ -15,5 +15,6 @@ import { storageAccount } from './storageAccount';
 import { qbittorrent } from './qbittorrent';
 import { storageSettings } from './storageSettings';
 import { mcp } from './mcp';
+import { resourceAutomation } from './resourceAutomation';
 
-export default mergeCatalogs(base, { common, auth, files, errors: { ...errors, services: serviceErrors }, appCopy, management, storageAccount, storageSettings, qbittorrent, mcp }, remainingPages, redesign, uiAudit, botConnection);
+export default mergeCatalogs(base, { common, auth, files, errors: { ...errors, services: serviceErrors }, appCopy, management, storageAccount, storageSettings, qbittorrent, mcp, resourceAutomation }, remainingPages, redesign, uiAudit, botConnection);

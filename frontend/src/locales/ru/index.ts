@@ -7,4 +7,5 @@ import { storageAccount } from './storageAccount';
 import { qbittorrent } from './qbittorrent';
 import { storageSettings } from './storageSettings';
 import { mcp } from './mcp';
-export default mergeCatalogs(ru, redesign, uiAudit, botConnection, { storageAccount, storageSettings, qbittorrent, mcp });
+import { resourceAutomation } from './resourceAutomation';
+export default mergeCatalogs(ru, redesign, uiAudit, botConnection, { storageAccount, storageSettings, qbittorrent, mcp, resourceAutomation });

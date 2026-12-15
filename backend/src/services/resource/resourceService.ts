@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
 import { pool, query } from '../../db/index.js';
 import { transaction } from '../../db/transaction.js';
+import { captureAndEvaluate } from './automationCases.js';
 import { invalidateStaleDistributionOutputs } from './distributionEligibility.js';
 import { currentAssetJoins, eligibleDistributionTargets } from './publishSources.js';
 import {
@@ -176,7 +177,12 @@ async function invalidateCandidateOutputs(client: PoolClient, candidateId: strin
     await invalidateStaleDistributionOutputs(client, candidateId);
 }
 
-export async function createResourceCandidate(input: ResourceCandidateInput, database: Pool = pool) {
+export async function createResourceCandidate(input: ResourceCandidateInput, database: Pool = pool, automationCapture?: {
+    subscriptionId: string;
+    messageId: number;
+    partIndex: number;
+    parserVersion: string;
+}) {
     const sourceId = validateUuid(input.sourceId, '来源 ID');
     const externalKey = requiredText(input.externalKey, 'externalKey', 1_000);
     const raw = input.rawContent || {};
@@ -237,6 +243,15 @@ export async function createResourceCandidate(input: ResourceCandidateInput, dat
                 await client.query(`INSERT INTO resource_reviews (candidate_id, action, from_status, to_status, reason)
                     VALUES ($1, 'source_changed', $2, 'reviewing', $3)`, [candidateId, previous.status,
                     previous.ingest_fingerprint ? '采集内容已变化，需重新审核' : '历史记录缺少采集指纹，需重新审核']);
+            }
+            if (automationCapture) {
+                await captureAndEvaluate(client, {
+                    candidateId,
+                    sourceId,
+                    ...automationCapture,
+                    inputFingerprint: fingerprint,
+                    candidate: { resourceType, title: candidate.title, description: candidate.description, sources: candidate.normalizedData.sources, body },
+                });
             }
         }
         const result = await client.query(`${candidateSelect} WHERE c.id = $1`, [candidateId]);

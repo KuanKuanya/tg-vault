@@ -54,6 +54,8 @@ const DEFAULT_CONFIG: TelegramResourceCollectionConfig = {
     preserveUnknownLinks: true,
 };
 
+export const TELEGRAM_RESOURCE_PARSER_VERSION = 'telegram-resource-parser-v1';
+
 const PROVIDERS: Array<{ domain: string; name: string; type: string }> = [
     { domain: 'pan.quark.cn', name: '夸克网盘', type: 'quark' },
     { domain: 'pan.baidu.com', name: '百度网盘', type: 'baidu' },
@@ -425,6 +427,11 @@ export async function collectTelegramResourceCandidates(input: { subscriptionId:
                     payload: messagePayload(message, input.source, resource, media),
                     capturedAt: message.date ? new Date(message.date * 1000).toISOString() : null,
                 },
+            }, undefined, {
+                subscriptionId: input.subscriptionId,
+                messageId: id,
+                partIndex: index,
+                parserVersion: TELEGRAM_RESOURCE_PARSER_VERSION,
             });
             candidates += 1;
         }

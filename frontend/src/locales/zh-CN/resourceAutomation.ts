@@ -1,0 +1,42 @@
+export const resourceAutomation = {
+  open: '影子评估', title: '来源策略与影子评估', description: '只展示本地规则建议，不会批准候选、转存网盘或发布到 Halo。',
+  source: '资源来源', close: '关闭', refresh: '刷新', loading: '正在加载…', saving: '保存中…', footer: '影子建议不会代替现有人工审核。',
+  safety: '影子模式只评估新增采集内容。启用前确认来源、消息水位与当前本地分析权限。', reason: '处理说明（非敏感）', unknown: '未知',
+  empty: { sources: '暂无可用来源。', assessments: '此来源暂无影子评估。', cases: '当前没有待决案例。' },
+  tabs: { label: '自动化区域', policy: '策略与开关', assessments: '影子结果', cases: '待决案例' },
+  pagination: { label: '自动化结果分页', range: '{{start}}–{{end}} / {{total}}', previous: '上一页', next: '下一页' },
+  errors: { failed: '操作失败，请重试。', conflict: '版本或状态已变化，请刷新并检查后重试。{{detail}}' },
+  notices: { policySaved: '策略已保存为新修订，尚未启用。', gateEnabled: '影子开关已更新。', gatePaused: '影子评估已暂停。', replayed: '回放已创建。', caseSaved: '案例处理已记录。' },
+  gates: {
+    title: '影子开关', help: '关闭是默认状态；任一级暂停都会阻止新评估。',
+    scope: { global: '全局', site: '站点', source: '来源' }, mode: { paused: '已暂停', shadow: '影子观察' },
+    enable: '启用影子', pause: '暂停', watermark: 'Telegram 消息下界', policy: '绑定策略', noPolicy: '无策略（诊断模式）', reason: '开关变更说明', reasonRequired: '请填写开关变更说明。',
+  },
+  policy: {
+    title: '策略修订', help: '当前绑定：{{bound}}。保存只创建修订，不会自动启用。', unbound: '未绑定', revision: '修订 {{revision}}',
+    resourceTypes: '适用资源类型', action: '动作', decision: '策略结果', missing: '未配置（待复核）', rightsActions: '材料覆盖的授权动作', rightsValidFrom: '授权生效时间', rightsValidUntil: '授权到期时间', validFrom: '策略生效时间（可空）',
+    values: { allow: '允许建议', deny: '拒绝', review: '人工复核' }, rightsRef: '授权材料版本引用',
+    rightsPlaceholder: '输入材料的 UUID 引用，不要粘贴授权原文', validUntil: '策略有效期截止（可空）', preview: '预览所选样本', save: '保存为新修订',
+    previewCount: '已评估 {{count}} 个样本', insufficient: '证据不足 {{count}} 项',
+  },
+  assessments: {
+    title: '影子评估记录', help: '选择历史输入修订进行策略预览或创建审计回放；结果不是执行指令。',
+    select: '选择', selectRevision: '选择输入修订 {{revision}}', result: '建议结果', actions: '动作与原因', evidence: '脱敏依据字段', created: '时间',
+    revision: '输入修订 {{revision}}', historical: '历史结果', selected: '已选 {{count}} 项', replay: '回放所选输入',
+    replayReason: '核对影子评估结果', selectionLimit: '每次最多选择 50 条输入修订。',
+  },
+  cases: {
+    title: '待决案例', help: '处置只关闭或暂缓当前案例，不批准候选、不改变来源授权。', filter: '状态', allActive: '全部活动',
+    open: '待处理', snoozed: '已暂缓', resolved: '已解决', dismissed: '已忽略', affected: '影响 {{count}} 个候选',
+    lastSeen: '最近发生：{{date}}', review: '处理案例', cancel: '收起', snoozeUntil: '暂缓至', snoozeAction: '暂缓', dismiss: '忽略本周期', resolve: '解决本周期',
+  },
+  summary: { blocked: '已阻止', needs_review: '待复核', eligible_for_next_gate: '可进入下一门禁', not_evaluated: '未评估' },
+  actions: { analyzeLocal: '本地分析', sendToModel: '发送到模型', copy: '转存', modify: '修改', insertAds: '植入广告', redistribute: '再分发', commercialUse: '商业使用' },
+  decisions: { allow: '建议允许', deny: '拒绝', review: '待复核', not_applicable: '不适用' },
+  reasons: {
+    POLICY_MISSING: '未配置来源策略', ACTION_UNSET: '动作未配置', REVIEW_REQUIRED: '策略要求复核', EVIDENCE_MISSING: '缺少适用授权证据', EVIDENCE_EXPIRED: '授权证据已过期',
+    SHARE_CODE_CONFLICT: '分享信息存在冲突', OUT_OF_SCOPE: '超出策略范围', ACTION_DENIED: '策略拒绝此动作', DESCRIPTION_MISSING: '缺少简介',
+  },
+  evidence: { resourceType: '资源类型', title: '标题', description: '简介', titlePresent: '标题存在', descriptionPresent: '简介存在', providers: '网盘类型', linkCount: '分享数量', shareCodeConflict: '分享码冲突' },
+  types: { '影视': '影视', '课程': '课程', '游戏': '游戏', '小说': '小说', '软件': '软件', '通用资源': '通用资源' },
+};

@@ -1,6 +1,6 @@
 {
   "baselineChecksum": "9e7cc7ee2f07f9563d0bb8bdcfdd54719c0b9c203bf9023fd2c88ff1d15235c1",
-  "schemaChecksum": "b7c21691cf248313f164d05e0b3ddcff768f6d7519997cb589f1164787c7a04b",
+  "schemaChecksum": "bff982d5ec0974b601effd9fb626490bd302a7ee5d689ee23efa76c7676bf89a",
   "migrations": [
     {
       "version": "2026082901",
@@ -196,6 +196,11 @@
       "version": "2026121505",
       "name": "manual_shares",
       "checksum": "cf73f5bd9f2df0a9f63c4583dbda9bf39233141468a490424db92eb14d60b60c"
+    },
+    {
+      "version": "2026121506",
+      "name": "resource_automation",
+      "checksum": "db57619c23c9bb1dce7898d45498b1dcb23741fbf0774f752b516cbfbc729af3"
     }
   ]
 }

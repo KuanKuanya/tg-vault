@@ -15,6 +15,7 @@ import { DistributionDialog } from './ResourceDistributionDialog';
 import { ResourceProcessingDialog } from './ResourceProcessingDialog';
 import { confidenceOf, dateOf, previewOf } from './resourceCandidateFormat';
 import { retryable, usePublishOutbox } from './usePublishOutbox';
+import { ResourceAutomationButton } from './ResourceAutomationPanel';
 
 const pageSize = 20;
 const statusValues: ResourceCandidateStatus[] = ['draft', 'reviewing', 'approved', 'rejected', 'duplicate', 'published', 'publish_failed'];
@@ -162,6 +163,7 @@ export function ResourceCandidatesPage() {
             <header className="tv-page-header op-page-heading">
                 <h1 id="resource-candidates-title">{t('sidebar.resourceCandidates')}</h1>
                 <div className="op-actions">
+                    <ResourceAutomationButton />
                     <Button className="op-action" onClick={() => setDistributionPlan('')}>
                         <ListChecks className="h-4 w-4" />{t('resourceReview.distribution.title')}
                     </Button>

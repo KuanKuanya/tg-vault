@@ -43,6 +43,7 @@ import { cleanupMcpRecords } from './mcp/operations.js';
 import { closeMcpLockPools } from './mcp/lockPool.js';
 import { recoverMcpFileBatches, stopMcpFileBatches } from './mcp/fileBatches.js';
 import resourceSourcesRouter from './routes/resourceSources.js';
+import resourceAutomationRouter from './routes/resourceAutomation.js';
 import resourceCandidatesRouter from './routes/resourceCandidates.js';
 import resourcePublishRouter from './routes/resourcePublish.js';
 import { configuredHaloPublisher, startHaloPublishWorker } from './services/resource/haloPublishWorker.js';
@@ -146,8 +147,8 @@ app.use(cors({
         },
     credentials: !allowAnyOrigin,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'X-API-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Size', 'X-Chunk-Sha256', 'X-Content-SHA256', 'Content-Range', 'X-Confirmation-Token', 'X-MCP-Upload-Ticket', 'Authorization', 'MCP-Protocol-Version', 'MCP-Session-Id', 'Last-Event-ID'],
-    exposedHeaders: ['MCP-Session-Id', 'WWW-Authenticate', 'Retry-After', 'X-Request-Id'],
+    allowedHeaders: ['Content-Type', 'X-API-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Size', 'X-Chunk-Sha256', 'X-Content-SHA256', 'Content-Range', 'X-Confirmation-Token', 'X-MCP-Upload-Ticket', 'Authorization', 'MCP-Protocol-Version', 'MCP-Session-Id', 'Last-Event-ID', 'Idempotency-Key'],
+    exposedHeaders: ['MCP-Session-Id', 'WWW-Authenticate', 'Retry-After', 'X-Request-Id', 'Idempotency-Replayed'],
 }));
 
 app.use((req, res, next) => {
@@ -227,6 +228,7 @@ app.use('/api/storage', storageRouter);
 app.use('/api/qbittorrent', qbittorrentRouter);
 app.use('/api/system', createSystemRouter(updateChecker));
 app.use('/api/resource-sources', resourceSourcesRouter);
+app.use('/api', resourceAutomationRouter);
 app.use('/api/resource-candidates', resourceCandidatesRouter);
 app.use('/api/resource-publish', resourcePublishRouter);
 app.use('/api/resource-processing', resourceProcessingRouter);

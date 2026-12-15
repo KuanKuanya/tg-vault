@@ -2,6 +2,20 @@
 CREATE EXTENSION IF NOT EXISTS "pg_trgm" WITH SCHEMA public;
 CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA public;
 
+CREATE FUNCTION public.prevent_resource_automation_history_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_TABLE_NAME = 'resource_automation_requests' AND TG_OP = 'UPDATE'
+        AND to_jsonb(OLD)->>'response_status' IS NULL AND to_jsonb(OLD)->>'response_body' IS NULL
+        AND to_jsonb(NEW)->>'response_status' IS NOT NULL AND to_jsonb(NEW)->>'response_body' IS NOT NULL
+        AND (to_jsonb(OLD) - 'response_status' - 'response_body') = (to_jsonb(NEW) - 'response_status' - 'response_body') THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'resource automation history is append-only';
+END;
+$$;
+
 CREATE FUNCTION public.protect_ready_resource_asset_set() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -395,6 +409,53 @@ CREATE TABLE public.resource_assets (
     CONSTRAINT resource_assets_source_ref_check CHECK ((jsonb_typeof(source_ref) = 'object'::text))
 );
 
+CREATE TABLE public.resource_automation_gate_events (
+    scope_key text NOT NULL,
+    gate_version integer NOT NULL,
+    previous_version integer NOT NULL,
+    mode text NOT NULL,
+    policy_revision_id uuid,
+    after_message_id bigint,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    request_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_automation_gate_events_actor_check CHECK ((btrim(actor) <> ''::text)),
+    CONSTRAINT resource_automation_gate_events_after_message_id_check CHECK (((after_message_id IS NULL) OR (after_message_id >= 0))),
+    CONSTRAINT resource_automation_gate_events_check CHECK (((previous_version >= 0) AND (previous_version < gate_version))),
+    CONSTRAINT resource_automation_gate_events_check1 CHECK (((scope_key ~~ 'source:%'::text) OR ((policy_revision_id IS NULL) AND (after_message_id IS NULL)))),
+    CONSTRAINT resource_automation_gate_events_gate_version_check CHECK ((gate_version > 0)),
+    CONSTRAINT resource_automation_gate_events_mode_check CHECK ((mode = ANY (ARRAY['paused'::text, 'shadow'::text]))),
+    CONSTRAINT resource_automation_gate_events_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 200))),
+    CONSTRAINT resource_automation_gate_events_scope_key_check CHECK (((scope_key = ANY (ARRAY['global'::text, 'site:default'::text])) OR (scope_key ~ '^source:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'::text)))
+);
+
+CREATE TABLE public.resource_automation_gate_heads (
+    scope_key text NOT NULL,
+    gate_version integer NOT NULL,
+    CONSTRAINT resource_automation_gate_heads_gate_version_check CHECK ((gate_version > 0)),
+    CONSTRAINT resource_automation_gate_heads_scope_key_check CHECK (((scope_key = ANY (ARRAY['global'::text, 'site:default'::text])) OR (scope_key ~ '^source:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'::text)))
+);
+
+CREATE TABLE public.resource_automation_requests (
+    request_id uuid NOT NULL,
+    actor text NOT NULL,
+    idempotency_key uuid NOT NULL,
+    method text NOT NULL,
+    path text NOT NULL,
+    request_digest text NOT NULL,
+    response_status integer,
+    response_body jsonb,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_automation_requests_actor_check CHECK ((btrim(actor) <> ''::text)),
+    CONSTRAINT resource_automation_requests_check CHECK (((response_status IS NULL) = (response_body IS NULL))),
+    CONSTRAINT resource_automation_requests_method_check CHECK ((method = 'POST'::text)),
+    CONSTRAINT resource_automation_requests_path_check CHECK ((btrim(path) <> ''::text)),
+    CONSTRAINT resource_automation_requests_request_digest_check CHECK ((request_digest ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_automation_requests_response_body_check CHECK (((response_body IS NULL) OR (jsonb_typeof(response_body) = 'object'::text))),
+    CONSTRAINT resource_automation_requests_response_status_check CHECK (((response_status >= 200) AND (response_status <= 299)))
+);
+
 CREATE TABLE public.resource_candidates (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     source_id uuid NOT NULL,
@@ -642,6 +703,61 @@ CREATE TABLE public.resource_raw_contents (
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
+CREATE TABLE public.resource_review_case_events (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    case_id uuid NOT NULL,
+    from_state text,
+    to_state text NOT NULL,
+    version integer NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    until timestamp with time zone,
+    request_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_review_case_events_actor_check CHECK ((btrim(actor) <> ''::text)),
+    CONSTRAINT resource_review_case_events_check CHECK (((to_state = 'snoozed'::text) = (until IS NOT NULL))),
+    CONSTRAINT resource_review_case_events_from_state_check CHECK ((from_state = ANY (ARRAY['open'::text, 'snoozed'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT resource_review_case_events_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 200))),
+    CONSTRAINT resource_review_case_events_to_state_check CHECK ((to_state = ANY (ARRAY['open'::text, 'snoozed'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT resource_review_case_events_version_check CHECK ((version > 0))
+);
+
+CREATE TABLE public.resource_review_case_members (
+    case_id uuid NOT NULL,
+    case_key text NOT NULL,
+    assessment_id uuid NOT NULL,
+    candidate_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL
+);
+
+CREATE TABLE public.resource_review_cases (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    case_key text NOT NULL,
+    cycle integer NOT NULL,
+    source_id uuid NOT NULL,
+    policy_revision_id uuid,
+    reason_code text NOT NULL,
+    action text NOT NULL,
+    scope_kind text NOT NULL,
+    scope_id uuid NOT NULL,
+    state text DEFAULT 'open'::text NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    first_seen_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    until timestamp with time zone,
+    reopened_from_id uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_review_cases_action_check CHECK ((action ~ '^[a-zA-Z][a-zA-Z0-9]{0,63}$'::text)),
+    CONSTRAINT resource_review_cases_case_key_check CHECK ((case_key ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_review_cases_check CHECK (((state = 'snoozed'::text) = (until IS NOT NULL))),
+    CONSTRAINT resource_review_cases_check1 CHECK (((cycle = 1) = (reopened_from_id IS NULL))),
+    CONSTRAINT resource_review_cases_cycle_check CHECK ((cycle > 0)),
+    CONSTRAINT resource_review_cases_reason_code_check CHECK ((reason_code ~ '^[A-Z][A-Z0-9_]{0,63}$'::text)),
+    CONSTRAINT resource_review_cases_scope_kind_check CHECK ((scope_kind = ANY (ARRAY['source'::text, 'candidate'::text]))),
+    CONSTRAINT resource_review_cases_state_check CHECK ((state = ANY (ARRAY['open'::text, 'snoozed'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT resource_review_cases_version_check CHECK ((version > 0))
+);
+
 CREATE TABLE public.resource_reviews (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     candidate_id uuid NOT NULL,
@@ -652,6 +768,38 @@ CREATE TABLE public.resource_reviews (
     changes jsonb DEFAULT '{}'::jsonb NOT NULL,
     reason text,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE public.resource_shadow_assessments (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    source_revision_id uuid NOT NULL,
+    input_fingerprint text NOT NULL,
+    policy_revision_id uuid,
+    evaluator_version text NOT NULL,
+    action_results jsonb NOT NULL,
+    evidence jsonb NOT NULL,
+    summary text NOT NULL,
+    replay_batch_id uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_shadow_assessments_action_results_check CHECK ((jsonb_typeof(action_results) = 'object'::text)),
+    CONSTRAINT resource_shadow_assessments_evaluator_version_check CHECK ((btrim(evaluator_version) <> ''::text)),
+    CONSTRAINT resource_shadow_assessments_evidence_check CHECK ((jsonb_typeof(evidence) = 'array'::text)),
+    CONSTRAINT resource_shadow_assessments_input_fingerprint_check CHECK ((input_fingerprint ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_shadow_assessments_summary_check CHECK ((summary = ANY (ARRAY['blocked'::text, 'needs_review'::text, 'eligible_for_next_gate'::text])))
+);
+
+CREATE TABLE public.resource_shadow_replay_batches (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    request_id uuid NOT NULL,
+    source_id uuid NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    source_revision_ids uuid[] NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_shadow_replay_batches_actor_check CHECK ((btrim(actor) <> ''::text)),
+    CONSTRAINT resource_shadow_replay_batches_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 200))),
+    CONSTRAINT resource_shadow_replay_batches_source_revision_ids_check CHECK (((cardinality(source_revision_ids) >= 1) AND (cardinality(source_revision_ids) <= 50)))
 );
 
 CREATE TABLE public.resource_share_links (
@@ -676,6 +824,56 @@ CREATE TABLE public.resource_share_links (
     CONSTRAINT resource_share_links_share_url_check CHECK ((share_url ~ '[^[:space:]]'::text)),
     CONSTRAINT resource_share_links_state_check CHECK ((state = ANY (ARRAY['CHECKING'::text, 'READY'::text, 'BROKEN'::text, 'EXPIRED'::text, 'REVOKED'::text, 'CHECK_FAILED'::text]))),
     CONSTRAINT share_check_lease CHECK (((check_token IS NULL) = (check_expires_at IS NULL)))
+);
+
+CREATE TABLE public.resource_source_policy_revisions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    source_id uuid NOT NULL,
+    revision integer NOT NULL,
+    scope jsonb NOT NULL,
+    actions jsonb NOT NULL,
+    rights_evidence jsonb,
+    created_by text NOT NULL,
+    reason text NOT NULL,
+    request_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_source_policy_revisions_actions_check CHECK ((jsonb_typeof(actions) = 'object'::text)),
+    CONSTRAINT resource_source_policy_revisions_created_by_check CHECK ((btrim(created_by) <> ''::text)),
+    CONSTRAINT resource_source_policy_revisions_reason_check CHECK (((length(btrim(reason)) >= 1) AND (length(btrim(reason)) <= 200))),
+    CONSTRAINT resource_source_policy_revisions_revision_check CHECK ((revision > 0)),
+    CONSTRAINT resource_source_policy_revisions_rights_evidence_check CHECK (((rights_evidence IS NULL) OR (jsonb_typeof(rights_evidence) = 'object'::text))),
+    CONSTRAINT resource_source_policy_revisions_scope_check CHECK ((jsonb_typeof(scope) = 'object'::text))
+);
+
+CREATE TABLE public.resource_source_revisions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    candidate_id uuid NOT NULL,
+    revision integer NOT NULL,
+    source_id uuid NOT NULL,
+    message_id bigint NOT NULL,
+    part_index integer NOT NULL,
+    input_fingerprint text NOT NULL,
+    parser_version text NOT NULL,
+    snapshot_version integer NOT NULL,
+    snapshot jsonb NOT NULL,
+    evaluated_at timestamp with time zone NOT NULL,
+    global_gate_version integer NOT NULL,
+    site_gate_version integer NOT NULL,
+    source_gate_version integer NOT NULL,
+    policy_revision_id uuid,
+    evaluator_version text NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT resource_source_revisions_evaluator_version_check CHECK ((btrim(evaluator_version) <> ''::text)),
+    CONSTRAINT resource_source_revisions_global_gate_version_check CHECK ((global_gate_version >= 0)),
+    CONSTRAINT resource_source_revisions_input_fingerprint_check CHECK ((input_fingerprint ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT resource_source_revisions_message_id_check CHECK ((message_id > 0)),
+    CONSTRAINT resource_source_revisions_parser_version_check CHECK ((btrim(parser_version) <> ''::text)),
+    CONSTRAINT resource_source_revisions_part_index_check CHECK ((part_index >= 0)),
+    CONSTRAINT resource_source_revisions_revision_check CHECK ((revision > 0)),
+    CONSTRAINT resource_source_revisions_site_gate_version_check CHECK ((site_gate_version >= 0)),
+    CONSTRAINT resource_source_revisions_snapshot_check CHECK ((jsonb_typeof(snapshot) = 'object'::text)),
+    CONSTRAINT resource_source_revisions_snapshot_version_check CHECK ((snapshot_version > 0)),
+    CONSTRAINT resource_source_revisions_source_gate_version_check CHECK ((source_gate_version >= 0))
 );
 
 CREATE TABLE public.resource_sources (
@@ -1184,11 +1382,26 @@ ALTER TABLE ONLY public.resource_assets
 ALTER TABLE ONLY public.resource_assets
     ADD CONSTRAINT resource_assets_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY public.resource_automation_gate_events
+    ADD CONSTRAINT resource_automation_gate_events_pkey PRIMARY KEY (scope_key, gate_version);
+
+ALTER TABLE ONLY public.resource_automation_gate_heads
+    ADD CONSTRAINT resource_automation_gate_heads_pkey PRIMARY KEY (scope_key);
+
+ALTER TABLE ONLY public.resource_automation_requests
+    ADD CONSTRAINT resource_automation_requests_actor_idempotency_key_key UNIQUE (actor, idempotency_key);
+
+ALTER TABLE ONLY public.resource_automation_requests
+    ADD CONSTRAINT resource_automation_requests_pkey PRIMARY KEY (request_id);
+
 ALTER TABLE ONLY public.resource_candidates
     ADD CONSTRAINT resource_candidates_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.resource_candidates
     ADD CONSTRAINT resource_candidates_source_id_external_key_key UNIQUE (source_id, external_key);
+
+ALTER TABLE ONLY public.resource_candidates
+    ADD CONSTRAINT resource_candidates_source_id_id_key UNIQUE (source_id, id);
 
 ALTER TABLE ONLY public.resource_distribution_files
     ADD CONSTRAINT resource_distribution_files_pkey PRIMARY KEY (target_id, asset_id);
@@ -1277,14 +1490,65 @@ ALTER TABLE ONLY public.resource_raw_contents
 ALTER TABLE ONLY public.resource_raw_contents
     ADD CONSTRAINT resource_raw_contents_source_id_external_key_key UNIQUE (source_id, external_key);
 
+ALTER TABLE ONLY public.resource_review_case_events
+    ADD CONSTRAINT resource_review_case_events_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_case_key_assessment_id_key UNIQUE (case_key, assessment_id);
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_pkey PRIMARY KEY (case_id, assessment_id);
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_case_key_cycle_key UNIQUE (case_key, cycle);
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_id_case_key_key UNIQUE (id, case_key);
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY public.resource_reviews
     ADD CONSTRAINT resource_reviews_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_candidate_id_id_key UNIQUE (candidate_id, id);
+
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_shadow_replay_batches
+    ADD CONSTRAINT resource_shadow_replay_batches_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_shadow_replay_batches
+    ADD CONSTRAINT resource_shadow_replay_batches_request_id_key UNIQUE (request_id);
 
 ALTER TABLE ONLY public.resource_share_links
     ADD CONSTRAINT resource_share_links_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.resource_share_links
     ADD CONSTRAINT resource_share_links_provider_share_id_share_revision_key UNIQUE NULLS NOT DISTINCT (provider, share_id, share_revision);
+
+ALTER TABLE ONLY public.resource_source_policy_revisions
+    ADD CONSTRAINT resource_source_policy_revisions_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resource_source_policy_revisions
+    ADD CONSTRAINT resource_source_policy_revisions_source_id_id_key UNIQUE (source_id, id);
+
+ALTER TABLE ONLY public.resource_source_policy_revisions
+    ADD CONSTRAINT resource_source_policy_revisions_source_id_revision_key UNIQUE (source_id, revision);
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_candidate_id_id_key UNIQUE (candidate_id, id);
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_candidate_id_revision_key UNIQUE (candidate_id, revision);
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_candidate_id_source_id_id_key UNIQUE (candidate_id, source_id, id);
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.resource_sources
     ADD CONSTRAINT resource_sources_pkey PRIMARY KEY (id);
@@ -1546,11 +1810,29 @@ CREATE INDEX resource_publish_queue_status_idx ON public.resource_publish_queue 
 
 CREATE INDEX resource_raw_contents_source_idx ON public.resource_raw_contents USING btree (source_id, captured_at DESC);
 
+CREATE UNIQUE INDEX resource_review_case_events_version_idx ON public.resource_review_case_events USING btree (case_id, version);
+
+CREATE INDEX resource_review_case_members_candidate_idx ON public.resource_review_case_members USING btree (candidate_id, created_at DESC);
+
+CREATE UNIQUE INDEX resource_review_cases_active_key_idx ON public.resource_review_cases USING btree (case_key) WHERE (state = ANY (ARRAY['open'::text, 'snoozed'::text]));
+
+CREATE INDEX resource_review_cases_source_state_idx ON public.resource_review_cases USING btree (source_id, state, last_seen_at DESC);
+
 CREATE INDEX resource_reviews_candidate_idx ON public.resource_reviews USING btree (candidate_id, created_at DESC);
+
+CREATE INDEX resource_shadow_assessments_candidate_idx ON public.resource_shadow_assessments USING btree (candidate_id, created_at DESC);
+
+CREATE UNIQUE INDEX resource_shadow_assessments_original_idx ON public.resource_shadow_assessments USING btree (source_revision_id) WHERE (replay_batch_id IS NULL);
+
+CREATE INDEX resource_shadow_assessments_policy_idx ON public.resource_shadow_assessments USING btree (policy_revision_id, created_at DESC);
+
+CREATE UNIQUE INDEX resource_shadow_assessments_replay_idx ON public.resource_shadow_assessments USING btree (replay_batch_id, source_revision_id) WHERE (replay_batch_id IS NOT NULL);
 
 CREATE INDEX resource_share_links_health_idx ON public.resource_share_links USING btree (state, last_checked_at);
 
 CREATE INDEX resource_share_links_target_idx ON public.resource_share_links USING btree (target_id, created_at DESC);
+
+CREATE INDEX resource_source_revisions_candidate_idx ON public.resource_source_revisions USING btree (candidate_id, revision DESC);
 
 CREATE INDEX resource_sources_enabled_idx ON public.resource_sources USING btree (enabled, kind, created_at DESC);
 
@@ -1566,7 +1848,21 @@ CREATE TRIGGER resource_asset_sets_immutable_trg BEFORE INSERT OR DELETE OR UPDA
 
 CREATE TRIGGER resource_assets_immutable_trg BEFORE INSERT OR DELETE OR UPDATE ON public.resource_assets FOR EACH ROW EXECUTE FUNCTION public.protect_ready_resource_assets();
 
+CREATE TRIGGER resource_automation_gate_events_append_only BEFORE DELETE OR UPDATE ON public.resource_automation_gate_events FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
+CREATE TRIGGER resource_automation_requests_append_only BEFORE DELETE OR UPDATE ON public.resource_automation_requests FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
 CREATE TRIGGER resource_halo_publish_snapshot_immutable_trg BEFORE UPDATE ON public.resource_halo_publish_outbox FOR EACH ROW EXECUTE FUNCTION public.protect_resource_halo_publish_snapshot();
+
+CREATE TRIGGER resource_review_case_events_append_only BEFORE DELETE OR UPDATE ON public.resource_review_case_events FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
+CREATE TRIGGER resource_shadow_assessments_append_only BEFORE DELETE OR UPDATE ON public.resource_shadow_assessments FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
+CREATE TRIGGER resource_shadow_replay_batches_append_only BEFORE DELETE OR UPDATE ON public.resource_shadow_replay_batches FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
+CREATE TRIGGER resource_source_policy_revisions_append_only BEFORE DELETE OR UPDATE ON public.resource_source_policy_revisions FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
+
+CREATE TRIGGER resource_source_revisions_append_only BEFORE DELETE OR UPDATE ON public.resource_source_revisions FOR EACH ROW EXECUTE FUNCTION public.prevent_resource_automation_history_mutation();
 
 CREATE TRIGGER storage_account_cooldowns_updated_at BEFORE UPDATE ON public.storage_account_cooldowns FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
 
@@ -1669,6 +1965,15 @@ ALTER TABLE ONLY public.resource_assets
 ALTER TABLE ONLY public.resource_assets
     ADD CONSTRAINT resource_assets_file_id_fkey FOREIGN KEY (file_id) REFERENCES public.files(id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY public.resource_automation_gate_events
+    ADD CONSTRAINT resource_automation_gate_events_policy_revision_id_fkey FOREIGN KEY (policy_revision_id) REFERENCES public.resource_source_policy_revisions(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_automation_gate_events
+    ADD CONSTRAINT resource_automation_gate_events_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.resource_automation_requests(request_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_automation_gate_heads
+    ADD CONSTRAINT resource_automation_gate_heads_scope_key_gate_version_fkey FOREIGN KEY (scope_key, gate_version) REFERENCES public.resource_automation_gate_events(scope_key, gate_version) DEFERRABLE INITIALLY DEFERRED;
+
 ALTER TABLE ONLY public.resource_candidates
     ADD CONSTRAINT resource_candidates_raw_content_id_fkey FOREIGN KEY (raw_content_id) REFERENCES public.resource_raw_contents(id) ON DELETE SET NULL;
 
@@ -1735,11 +2040,74 @@ ALTER TABLE ONLY public.resource_publish_queue
 ALTER TABLE ONLY public.resource_raw_contents
     ADD CONSTRAINT resource_raw_contents_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id);
 
+ALTER TABLE ONLY public.resource_review_case_events
+    ADD CONSTRAINT resource_review_case_events_case_id_fkey FOREIGN KEY (case_id) REFERENCES public.resource_review_cases(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_case_events
+    ADD CONSTRAINT resource_review_case_events_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.resource_automation_requests(request_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_assessment_id_fkey FOREIGN KEY (assessment_id) REFERENCES public.resource_shadow_assessments(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_candidate_id_assessment_id_fkey FOREIGN KEY (candidate_id, assessment_id) REFERENCES public.resource_shadow_assessments(candidate_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_case_members
+    ADD CONSTRAINT resource_review_case_members_case_id_case_key_fkey FOREIGN KEY (case_id, case_key) REFERENCES public.resource_review_cases(id, case_key) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_policy_revision_id_fkey FOREIGN KEY (policy_revision_id) REFERENCES public.resource_source_policy_revisions(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_reopened_from_id_fkey FOREIGN KEY (reopened_from_id) REFERENCES public.resource_review_cases(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_review_cases
+    ADD CONSTRAINT resource_review_cases_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id) ON DELETE RESTRICT;
+
 ALTER TABLE ONLY public.resource_reviews
     ADD CONSTRAINT resource_reviews_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_candidate_id_source_revision_i_fkey FOREIGN KEY (candidate_id, source_revision_id) REFERENCES public.resource_source_revisions(candidate_id, id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_policy_revision_id_fkey FOREIGN KEY (policy_revision_id) REFERENCES public.resource_source_policy_revisions(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_shadow_assessments
+    ADD CONSTRAINT resource_shadow_assessments_replay_batch_id_fkey FOREIGN KEY (replay_batch_id) REFERENCES public.resource_shadow_replay_batches(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_shadow_replay_batches
+    ADD CONSTRAINT resource_shadow_replay_batches_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.resource_automation_requests(request_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_shadow_replay_batches
+    ADD CONSTRAINT resource_shadow_replay_batches_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id) ON DELETE RESTRICT;
+
 ALTER TABLE ONLY public.resource_share_links
     ADD CONSTRAINT resource_share_links_target_id_provider_fkey FOREIGN KEY (target_id, provider) REFERENCES public.resource_distribution_targets(id, provider) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.resource_source_policy_revisions
+    ADD CONSTRAINT resource_source_policy_revisions_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.resource_automation_requests(request_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_source_policy_revisions
+    ADD CONSTRAINT resource_source_policy_revisions_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_candidate_id_fkey FOREIGN KEY (candidate_id) REFERENCES public.resource_candidates(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_source_id_candidate_id_fkey FOREIGN KEY (source_id, candidate_id) REFERENCES public.resource_candidates(source_id, id) DEFERRABLE INITIALLY DEFERRED;
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.resource_sources(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.resource_source_revisions
+    ADD CONSTRAINT resource_source_revisions_source_id_policy_revision_id_fkey FOREIGN KEY (source_id, policy_revision_id) REFERENCES public.resource_source_policy_revisions(source_id, id) DEFERRABLE INITIALLY DEFERRED;
 
 ALTER TABLE ONLY public.storage_account_cooldowns
     ADD CONSTRAINT storage_account_cooldowns_storage_account_id_fkey FOREIGN KEY (storage_account_id) REFERENCES public.storage_accounts(id) ON DELETE CASCADE;

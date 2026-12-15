@@ -13,16 +13,19 @@ test('empty-database snapshot bootstrap includes every migration and resource di
     await withEmptyDatabase(async database => {
         const status = await migrateDatabase(database);
         assert.equal(status.current, true);
-        assert.equal(status.applied.at(-1)?.version, '2026121505');
+        assert.equal(status.applied.at(-1)?.version, '2026121506');
         const result = await database.query(`SELECT table_name FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name LIKE 'resource_%'
             ORDER BY table_name`);
         assert.deepEqual(result.rows.map(row => row.table_name), [
-            'resource_ad_insertion_items', 'resource_ad_insertion_plans', 'resource_asset_sets', 'resource_assets', 'resource_candidates',
-            'resource_distribution_files', 'resource_distribution_plans', 'resource_distribution_schedule',
-            'resource_distribution_targets', 'resource_halo_publish_outbox', 'resource_manual_shares', 'resource_processing_items', 'resource_processing_jobs',
-            'resource_processing_policies', 'resource_publish_queue', 'resource_raw_contents',
-            'resource_reviews', 'resource_share_links', 'resource_sources',
+            'resource_ad_insertion_items', 'resource_ad_insertion_plans', 'resource_asset_sets', 'resource_assets',
+            'resource_automation_gate_events', 'resource_automation_gate_heads', 'resource_automation_requests',
+            'resource_candidates', 'resource_distribution_files', 'resource_distribution_plans', 'resource_distribution_schedule',
+            'resource_distribution_targets', 'resource_halo_publish_outbox', 'resource_manual_shares',
+            'resource_processing_items', 'resource_processing_jobs', 'resource_processing_policies', 'resource_publish_queue', 'resource_raw_contents',
+            'resource_review_case_events', 'resource_review_case_members', 'resource_review_cases', 'resource_reviews',
+            'resource_shadow_assessments', 'resource_shadow_replay_batches', 'resource_share_links', 'resource_source_policy_revisions',
+            'resource_source_revisions', 'resource_sources',
         ]);
         assert.equal((await migrateDatabase(database)).current, true);
     });
