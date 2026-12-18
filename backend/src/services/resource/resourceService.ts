@@ -4,6 +4,8 @@ import type { Pool, PoolClient } from 'pg';
 import { pool, query } from '../../db/index.js';
 import { transaction } from '../../db/transaction.js';
 import { captureAndEvaluate } from './automationCases.js';
+import { queueApprovedCandidate, queueNewTelegramShares } from './cloudSaveQueue.js';
+import { enqueueHaloForCandidate } from './autoDistribution.js';
 import { invalidateStaleDistributionOutputs } from './distributionEligibility.js';
 import { currentAssetJoins, eligibleDistributionTargets } from './publishSources.js';
 import {
@@ -245,6 +247,9 @@ export async function createResourceCandidate(input: ResourceCandidateInput, dat
                     previous.ingest_fingerprint ? '采集内容已变化，需重新审核' : '历史记录缺少采集指纹，需重新审核']);
             }
             if (automationCapture) {
+                if (!previous) await queueNewTelegramShares(client, sourceId, {
+                    id: candidateId, title: candidate.title, status: 'draft', sources: candidate.normalizedData.sources,
+                });
                 await captureAndEvaluate(client, {
                     candidateId,
                     sourceId,
@@ -292,7 +297,7 @@ const publishFields = ['title', 'description', 'resource_type', 'category', 'tag
 export async function reviewResourceCandidate(id: string, input: ResourceReviewInput, database: Pool = pool) {
     validateUuid(id, '候选 ID');
     const status = ensureStatus(input.status);
-    return transaction(database, async client => {
+    const reviewed = await transaction(database, async client => {
         const currentResult = await client.query(`SELECT status, xmin::text AS review_version, ${publishFields.join(', ')}
             FROM resource_candidates WHERE id = $1 FOR UPDATE`, [id]);
         if (!currentResult.rows[0]) throw new ResourceServiceError('候选不存在', 404);
@@ -317,7 +322,8 @@ export async function reviewResourceCandidate(id: string, input: ResourceReviewI
                 platform = CASE WHEN $14::boolean THEN $15 ELSE platform END,
                 cover_url = CASE WHEN $16::boolean THEN $17 ELSE cover_url END,
                 confidence = CASE WHEN $18::boolean THEN $19 ELSE confidence END,
-                normalized_data = COALESCE($20::jsonb, normalized_data), updated_at = now(), reviewed_at = now()
+                normalized_data = COALESCE($20::jsonb, normalized_data),
+                review_version = review_version + 1, updated_at = now(), reviewed_at = now()
              WHERE id = $1`,
             [id, status, input.title === undefined ? null : requiredText(input.title, '候选标题', 500), input.description !== undefined, optionalText(input.description, '候选简介', 2_000_000),
                 input.resourceType === undefined ? null : requiredText(input.resourceType, '资源类型', 100), input.category !== undefined, optionalText(input.category, '分类', 200),
@@ -338,8 +344,13 @@ export async function reviewResourceCandidate(id: string, input: ResourceReviewI
             await client.query(`UPDATE resource_halo_publish_outbox SET state = 'superseded', updated_at = now()
                 WHERE candidate_id = $1 AND state IN ('pending', 'failed')`, [id]);
         }
+        if (status === 'approved') {
+            await queueApprovedCandidate(client, id, { retryFailed: current.status !== 'approved' });
+        }
         return toCandidate(result.rows[0]);
     });
+    if (status === 'approved') await enqueueHaloForCandidate(id, database);
+    return reviewed;
 }
 
 export async function getResourcePublishQueue(filters: { status?: string; limit: number; offset: number }) {

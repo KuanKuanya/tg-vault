@@ -10,6 +10,7 @@ import { invalidateStaleDistributionOutputs } from './distributionEligibility.js
 import { LocalAssetImportError } from './localAssetImportFile.js';
 import { activeCompositions, lockVideoCandidate, VideoBrandingError, videoSnapshot, type VideoSnapshot } from './videoBranding.js';
 import { renderVideo, type VideoOptions } from './videoBrandingFiles.js';
+import { VIDEO_BRANDED_VALIDATION_FAILED, validateVideoBrandedOutput } from './videoBrandingValidation.js';
 
 interface Job {
     id: string;
@@ -66,27 +67,37 @@ async function publishOutput(client: PoolClient, claim: Claim, output: Output, s
         VALUES ($1, $2, 'video', 'video/mp4', $3, $4, $5, $6, 'resource_processing') RETURNING id`,
     [output.name, output.storedName, output.sizeBytes, output.path, output.probe.width, output.probe.height]);
     const { rows: [derived] } = await client.query<{ id: string }>(`INSERT INTO resource_asset_sets
-        (candidate_id, parent_set_id, kind, version, manifest_version, content_fingerprint)
-        SELECT $1, $2, 'BRANDED', max(version) + 1, $3, $4 FROM resource_asset_sets WHERE candidate_id = $1 RETURNING id`,
+        (candidate_id, parent_set_id, kind, version, manifest_version, content_fingerprint, content_kind)
+        SELECT $1, $2, 'BRANDED', max(version) + 1, $3, $4, 'VIDEO' FROM resource_asset_sets WHERE candidate_id = $1 RETURNING id`,
     [candidateId, assetSetId, output.manifest.manifestVersion, output.manifest.contentFingerprint]);
     const { rows: [asset] } = await client.query<{ id: string }>(`INSERT INTO resource_assets
         (asset_set_id, file_id, relative_path, file_name, mime_type, size_bytes, sha256, source_ref)
         VALUES ($1, $2, $3, $4, 'video/mp4', $5, $6, $7) RETURNING id`, [derived.id, indexed.id, source.relativePath,
         output.name, output.sizeBytes, output.sha256, { inputAssetId: source.assetId, adAssetId, insertAtSeconds }]);
-    await client.query(`UPDATE resource_asset_sets SET is_current = false, updated_at = now() WHERE id = $1`, [assetSetId]);
-    await client.query(`UPDATE resource_asset_sets SET status = 'READY', is_current = true, updated_at = now() WHERE id = $1`, [derived.id]);
-    await invalidateStaleDistributionOutputs(client, candidateId);
-    await client.query(`UPDATE resource_processing_jobs SET state = 'READY', output_set_id = $2, updated_at = now()
-        WHERE id = $1`, [claim.id, derived.id]);
+    // 台账先落：成品校验的期望指纹取自处理台账（成片指纹），且台账外键要求任务已登记输出资产集。
+    await client.query(`UPDATE resource_processing_jobs SET output_set_id = $2, updated_at = now() WHERE id = $1`,
+        [claim.id, derived.id]);
     await client.query(`INSERT INTO resource_processing_items (job_id, input_set_id, input_asset_id, output_set_id,
         output_asset_id, action, before_sha256, after_sha256, status) VALUES ($1, $2, $3, $4, $5, 'REENCODE', $6, $7, 'SUCCEEDED')`,
     [claim.id, assetSetId, source.assetId, derived.id, asset.id, source.sha256, output.sha256]);
+    // 成品校验（总方案 §8.5）：未通过校验的 BRANDED 成品不得分发或发布。
+    const validation = await validateVideoBrandedOutput(client, { assetSetId: derived.id, jobId: claim.id });
+    if (validation.state !== 'PASSED') {
+        // 明确失败：成品集标记 FAILED（校验结论与失败原因已写回资产集行），任务按稳定错误码失败。
+        await client.query(`UPDATE resource_asset_sets SET status = 'FAILED', updated_at = now() WHERE id = $1`, [derived.id]);
+        return { state: 'failed' as const, code: VIDEO_BRANDED_VALIDATION_FAILED };
+    }
+    await client.query(`UPDATE resource_asset_sets SET is_current = false, updated_at = now() WHERE id = $1`, [assetSetId]);
+    await client.query(`UPDATE resource_asset_sets SET status = 'READY', is_current = true, updated_at = now() WHERE id = $1`, [derived.id]);
+    await invalidateStaleDistributionOutputs(client, candidateId);
+    await client.query(`UPDATE resource_processing_jobs SET state = 'READY', updated_at = now() WHERE id = $1`, [claim.id]);
     const settled = await client.query(`UPDATE transfer_tasks SET status = 'completed', stage = 'completed', progress = 100,
         completed_items = 1, total_bytes = $3, transferred_bytes = $3, lease_token = NULL, lease_expires_at = NULL,
         finished_at = now(), snapshot_version = snapshot_version + 1 WHERE source_type = 'resource_processing' AND id = $1
         AND lease_token = $2 AND lease_expires_at > clock_timestamp()`, [claim.transferId, claim.token, output.sizeBytes]);
     if (!settled.rowCount) throw new VideoBrandingError(409, 'LEASE_LOST');
     signal.throwIfAborted();
+    return { state: 'ready' as const };
 }
 
 async function settleFailure(db: Pool, claim: Claim, code: string | null) {
@@ -116,7 +127,14 @@ export async function processOneVideoBranding(db: Pool = pool, options: VideoOpt
         await transaction(db, client => validateInputs(client, claim));
         output = await renderVideo(db, claim.snapshot, claim.token, signal, options);
         const rendered = output;
-        await transaction(db, client => publishOutput(client, claim, rendered, signal));
+        const published = await transaction(db, client => publishOutput(client, claim, rendered, signal));
+        if (published.state === 'failed') {
+            // 成品校验未通过：结论与失败原因已落库，任务按稳定错误码明确失败（不静默放行）。
+            return settleFailure(db, claim, published.code).catch(failure => {
+                if (failure instanceof VideoBrandingError && failure.code === 'LEASE_LOST') return 'lease_lost';
+                throw failure;
+            });
+        }
         return 'ready';
     } catch (error) {
         if (output) {

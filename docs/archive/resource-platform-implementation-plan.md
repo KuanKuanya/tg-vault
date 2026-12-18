@@ -2,7 +2,7 @@
 
 ## 目标
 
-本文记录第一期基础流程。自动运营业务目标见 [AI 自动运营与例外处理设计](ai-operations-design.md)，实现契约见 [自动运营实现蓝图](automation-implementation-blueprint.md)，开源项目的可借鉴行为见 [自动化参考评审](automation-reference-review.md)。目前仍以人工审核为主；下一阶段先做默认关闭、只读且不改变现有审核结果的 A1 影子评估，再按验收结果启用策略分流。这不等同于取消审核或直接开放自动发布。
+本文记录第一期基础流程。自动运营业务目标见 [AI 自动运营与例外处理设计](../ai-operations-design.md)，实现契约见 [自动运营实现蓝图](../automation-implementation-blueprint.md)，开源项目的可借鉴行为见 [自动化参考评审](../automation-reference-review.md)。当前总方案见 [自动化资源运营平台总方案](../automated-resource-operations-platform-plan.md)。目前仍以人工审核为主；下一阶段先做默认关闭、只读且不改变现有审核结果的 A1 影子评估，再按验收结果启用策略分流。这不等同于取消审核或直接开放自动发布。
 
 在 `tg-vault` 上建设采集、归档、解析、审核和发布能力，在 Halo 插件上建设资源模型、用户下载和跨系统同步能力。
 

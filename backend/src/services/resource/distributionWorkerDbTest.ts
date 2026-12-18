@@ -28,8 +28,8 @@ async function fixture(database: pg.Pool) {
     await database.query(`INSERT INTO resource_assets (asset_set_id, file_id, relative_path, file_name, size_bytes, sha256)
         VALUES ($1, $2, $3, $3, $4, $5)`, [assetSetId, fileId, name, bytes.length, sha256]);
     await database.query(`UPDATE resource_asset_sets SET status = 'READY', is_current = true WHERE id = $1`, [assetSetId]);
-    const accounts = await database.query(`INSERT INTO storage_accounts (type, name, config)
-        VALUES ('baidu', 'Baidu fake', '{}'), ('quark', 'Quark fake', '{}') RETURNING id, type`);
+    const accounts = await database.query(`INSERT INTO storage_accounts (type, name, config, is_active)
+        VALUES ('baidu', 'Baidu fake', '{}', true), ('quark', 'Quark fake', '{}', true) RETURNING id, type`);
     const accountIds = Object.fromEntries(accounts.rows.map(row => [row.type, row.id]));
     const baidu = new FakePanProvider('baidu');
     const quark = new FakePanProvider('quark');
@@ -87,8 +87,8 @@ async function batchFixture(database: pg.Pool) {
         INSERT INTO resource_sources (kind, name) VALUES ('test', 'batch') RETURNING id
     ) INSERT INTO resource_candidates (source_id, external_key, title, status)
         SELECT id, 'batch', 'batch', 'approved' FROM source RETURNING id`);
-    const { rows: [account] } = await database.query(`INSERT INTO storage_accounts (type, name, config)
-        VALUES ('quark', 'batch', '{}') RETURNING id`);
+    const { rows: [account] } = await database.query(`INSERT INTO storage_accounts (type, name, config, is_active)
+        VALUES ('quark', 'batch', '{}', true) RETURNING id`);
     const { rows: [assets] } = await database.query(`INSERT INTO resource_asset_sets (candidate_id, kind, version, content_fingerprint)
         VALUES ($1, 'ORIGINAL', 1, $2) RETURNING id`, [candidate.id, batch.contentFingerprint]);
     const local = new Map<string, Buffer>();

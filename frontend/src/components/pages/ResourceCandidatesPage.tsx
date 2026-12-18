@@ -1,21 +1,23 @@
 import './operations.css';
 import './ResourceCandidatesPage.css';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckCircle2, ChevronLeft, ChevronRight, Eye, FileText, Info, ListChecks, Package, RefreshCw, UploadCloud, X, XCircle } from '../ui/icons';
+import { CheckCircle2, ChevronLeft, ChevronRight, Cloud, Eye, FileText, Info, ListChecks, Package, RefreshCw, UploadCloud, X, XCircle } from '../ui/icons';
+import { CloudSaveDialog } from './CloudSaveDialog';
 import { Button } from '../ui/Button';
-import { SearchFilters } from '../ui/SearchFilters';
 import { IndeterminateSpinner } from '../ui/IndeterminateSpinner';
 import { API_BASE } from '../../services/config';
 import { ApiActionError } from '../../services/apiActionError';
 import resourceApi, { type PublishEvent, type ResourceCandidate, type ResourceCandidateStatus, type ResourceSource } from '../../services/resourceApi';
 import { CandidateEditor, CandidateRejectDialog } from './ResourceCandidateDialogs';
 import { CandidateSourceCounts } from './CandidateSources';
+import { AiAssistPanel } from './AiAssistPanel';
+import { AiSettingsPanel } from './AiSettingsPanel';
+import { BrandAssetsPanel } from './BrandAssetsPanel';
 import { DistributionDialog } from './ResourceDistributionDialog';
 import { ResourceProcessingDialog } from './ResourceProcessingDialog';
 import { confidenceOf, dateOf, previewOf } from './resourceCandidateFormat';
 import { retryable, usePublishOutbox } from './usePublishOutbox';
-import { ResourceAutomationButton } from './ResourceAutomationPanel';
 
 const pageSize = 20;
 const statusValues: ResourceCandidateStatus[] = ['draft', 'reviewing', 'approved', 'rejected', 'duplicate', 'published', 'publish_failed'];
@@ -78,9 +80,15 @@ export function ResourceCandidatesPage() {
     const [notice, setNotice] = useState<string | null>(null);
     const [dialog, setDialog] = useState<ReviewDialog | null>(null);
     const [distributionPlan, setDistributionPlan] = useState<string | null>(null);
+    const [saveItems, setSaveItems] = useState<ResourceCandidate[] | null>(null);
+    const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
     const queue = usePublishOutbox(items);
     const busy = saving || queue.submitting;
     const refresh = () => setRevision(current => current + 1);
+    const selectedCandidate = useMemo(
+        () => items.find(item => item.id === selectedCandidateId) ?? items[0] ?? null,
+        [items, selectedCandidateId],
+    );
     const statusLabel = (value: ResourceCandidateStatus) => t(`resourceReview.status.${value === 'publish_failed' ? 'publishFailed' : value}`);
     const sourceMap = new Map(sources.map(source => [source.id, source.name]));
     const sourceName = (item: ResourceCandidate) => sourceMap.get(item.sourceId || '') || item.sourceName || t('resourceReview.uncategorized');
@@ -163,8 +171,10 @@ export function ResourceCandidatesPage() {
             <header className="tv-page-header op-page-heading">
                 <h1 id="resource-candidates-title">{t('sidebar.resourceCandidates')}</h1>
                 <div className="op-actions">
-                    <ResourceAutomationButton />
-                    <Button className="op-action" onClick={() => setDistributionPlan('')}>
+                    <Button className="op-action" disabled={loading || busy} onClick={() => setSaveItems(items)}>
+                        <Cloud className="h-4 w-4" />{t('resourceAutomation.cloudSave.title')}
+                    </Button>
+                    <Button variant="outline" className="op-action" onClick={() => setDistributionPlan('')}>
                         <ListChecks className="h-4 w-4" />{t('resourceReview.distribution.title')}
                     </Button>
                     <Button variant="outline" size="icon" onClick={refresh} disabled={loading || busy}
@@ -173,6 +183,7 @@ export function ResourceCandidatesPage() {
                     </Button>
                 </div>
             </header>
+            {saveItems && <CloudSaveDialog candidates={saveItems} sources={sources} sourceId={sourceId} onClose={() => setSaveItems(null)} />}
             {distributionPlan !== null && <DistributionDialog initialPlanId={distributionPlan} onClose={() => { setDistributionPlan(null); refresh(); }} />}
             {dialog?.mode === 'process' && <ResourceProcessingDialog candidate={dialog.candidate}
                 onClose={() => { changeDialog(null); refresh(); }} onPlanCreated={planId => { changeDialog(null); setDistributionPlan(planId); }} />}
@@ -183,28 +194,27 @@ export function ResourceCandidatesPage() {
                 busy={saving} error={actionError} onClose={() => changeDialog(null)}
                 onReject={reason => void review('reject', () => resourceApi.reviewCandidate(dialog.candidate, 'reject', reason))} />}
 
-            <section className="tv-panel tv-files-filters" aria-label={t('resourceReview.filters.label')}>
-                <SearchFilters query={search} onSearch={setSearch} onClear={resetFilters}
-                    searchLabel={t('resourceReview.filters.search')} placeholder={t('resourceReview.filters.searchPlaceholder')}
-                    filterLabel={t('resourceReview.filters.toggle')}
-                    activeFilters={[status !== 'all' ? statusLabel(status) : '', sourceMap.get(sourceId) || ''].filter(Boolean)}>
-                    <div className="resource-candidate-form-grid">
-                        <label className="op-field">
-                            <span>{t('resourceReview.filters.status')}</span>
-                            <select className="tv-field op-input" value={status} onChange={event => { setOffset(0); setStatus(event.target.value as StatusFilter); }}>
-                                <option value="all">{t('resourceReview.filters.all')}</option>
-                                {statusValues.map(value => <option key={value} value={value}>{statusLabel(value)}</option>)}
-                            </select>
-                        </label>
-                        <label className="op-field">
-                            <span>{t('resourceReview.filters.source')}</span>
-                            <select className="tv-field op-input" value={sourceId} onChange={event => { setOffset(0); setSourceId(event.target.value); }}>
-                                <option value="">{t('resourceReview.filters.allSources')}</option>
-                                {sources.map(source => <option key={source.id} value={source.id}>{source.name}</option>)}
-                            </select>
-                        </label>
-                    </div>
-                </SearchFilters>
+            <section className="tv-panel resource-candidate-filterbar" aria-label={t('resourceReview.filters.label')}>
+                <label className="op-field resource-candidate-search">
+                    <span>{t('resourceReview.filters.search')}</span>
+                    <input className="tv-field op-input" type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder={t('resourceReview.filters.searchPlaceholder')} />
+                </label>
+                <label className="op-field">
+                    <span>{t('resourceReview.filters.status')}</span>
+                    <select className="tv-field op-input" value={status} onChange={event => { setOffset(0); setStatus(event.target.value as StatusFilter); }}>
+                        <option value="all">{t('resourceReview.filters.all')}</option>
+                        {statusValues.map(value => <option key={value} value={value}>{statusLabel(value)}</option>)}
+                    </select>
+                </label>
+                <label className="op-field">
+                    <span>{t('resourceReview.filters.source')}</span>
+                    <select className="tv-field op-input" value={sourceId} onChange={event => { setOffset(0); setSourceId(event.target.value); }}>
+                        <option value="">{t('resourceReview.filters.allSources')}</option>
+                        {sources.map(source => <option key={source.id} value={source.id}>{source.name}</option>)}
+                    </select>
+                </label>
+                <Button variant="outline" className="op-action resource-candidate-reset" onClick={resetFilters}
+                    disabled={status === 'all' && !sourceId && !search}>{t('resourceReview.actions.reset')}</Button>
             </section>
 
             {notice && <div className="op-notice op-notice--success" role="status">
@@ -270,6 +280,9 @@ export function ResourceCandidatesPage() {
                             {feedback && !feedback.error && event?.state === 'pending' && <p role="status">{feedback.text}</p>}
                         </div>
                         <div className="op-actions resource-candidate-actions">
+                            {!['rejected', 'duplicate'].includes(candidate.status) && <Button variant="outline" size="sm" className="op-action" disabled={busy} onClick={() => setSaveItems([candidate])}>
+                                <Cloud className="h-4 w-4" />{t('resourceAutomation.cloudSave.single')}
+                            </Button>}
                             <Button variant="ghost" size="sm" className="op-action" disabled={busy} onClick={() => changeDialog({ mode: 'edit', candidate })}>
                                 <Eye className="h-4 w-4" />{t('resourceReview.actions.viewDetails')}
                             </Button>
@@ -304,6 +317,10 @@ export function ResourceCandidatesPage() {
                 </nav>}
             </>}
             </section>
+
+            <AiAssistPanel candidates={items} candidate={selectedCandidate} onSelectCandidate={setSelectedCandidateId} />
+            <AiSettingsPanel />
+            <BrandAssetsPanel />
         </main>
     );
 }

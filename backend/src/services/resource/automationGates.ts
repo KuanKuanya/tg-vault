@@ -1,14 +1,24 @@
 import type { PoolClient } from 'pg';
-import type { AutomationPolicy } from './shadowEvaluator.js';
+import type { AutomationAction, AutomationPolicy } from './shadowEvaluator.js';
 import { AutomationError } from './automationError.js';
+import {
+    decideGrayStage, findEffectiveGrayRelease, grayScopeAncestors, grayScopeChain, GRAY_ACTION_AI_TASK,
+    parseGrayScopeKey, selectGrayStage, type GrayCandidate, type GrayDecision, type GrayReasonCode,
+    type GrayStage,
+} from './grayReleaseService.js';
+import { checkReplayGate, EVALUATION_CODES } from './evaluationReplayService.js';
 
 const SITE_KEY = 'site:default';
 const ACTOR = 'web-admin';
 
+/** 闸门模式：paused（关闭）→ shadow（只读建议）→ limited（按比例）→ full（全量）。 */
+export const GATE_MODES = ['paused', 'shadow', 'limited', 'full'] as const;
+export type GateMode = typeof GATE_MODES[number];
+
 export interface GateInput {
     scopeKey: string;
     expectedGateVersion: number;
-    mode: 'paused' | 'shadow';
+    mode: GateMode;
     policyRevisionId?: string | null;
     afterMessageId?: number;
     reason: string;
@@ -17,7 +27,7 @@ export interface GateInput {
 interface GateRow {
     scope_key: string;
     gate_version: number;
-    mode: 'paused' | 'shadow';
+    mode: GateMode;
     policy_revision_id: string | null;
     after_message_id: string | number | null;
     created_at: Date | string;
@@ -25,6 +35,15 @@ interface GateRow {
 
 function sourceScope(sourceId: string): string {
     return `source:${sourceId.toLowerCase()}`;
+}
+
+/** 闸门模式档位：paused 最严格，full 最宽松。 */
+function gateModeRank(mode: GateMode): number {
+    return mode === 'paused' ? 0 : mode === 'shadow' ? 1 : mode === 'limited' ? 2 : 3;
+}
+
+function stricterGateMode(left: GateMode, right: GateMode): GateMode {
+    return gateModeRank(left) <= gateModeRank(right) ? left : right;
 }
 
 function gateView(scopeKey: string, row?: GateRow | null) {
@@ -77,27 +96,28 @@ export async function savePolicy(
 }
 
 export async function setGate(client: PoolClient, body: GateInput, requestId: string) {
-    const isSource = body.scopeKey.startsWith('source:');
-    const sourceId = isSource ? body.scopeKey.slice('source:'.length).toLowerCase() : null;
+    const scope = parseGrayScopeKey(body.scopeKey);
+    const scopeKey = scope.scopeKey;
+    const isSource = scope.kind === 'source';
+    const sourceId = scope.sourceId ?? null;
     if (isSource && !sourceId) throw new AutomationError('INVALID_INPUT');
-    if (!isSource && body.scopeKey !== 'global' && body.scopeKey !== SITE_KEY) throw new AutomationError('INVALID_INPUT');
     if (isSource) {
         const source = await client.query('SELECT id FROM resource_sources WHERE id = $1 FOR SHARE', [sourceId]);
         if (!source.rowCount) throw new AutomationError('NOT_FOUND');
     }
 
     const insertedHead = await client.query(`INSERT INTO resource_automation_gate_heads (scope_key, gate_version)
-        VALUES ($1, 1) ON CONFLICT (scope_key) DO NOTHING RETURNING scope_key`, [body.scopeKey]);
+        VALUES ($1, 1) ON CONFLICT (scope_key) DO NOTHING RETURNING scope_key`, [scopeKey]);
     const head = await client.query<{ gate_version: number }>(
-        'SELECT gate_version FROM resource_automation_gate_heads WHERE scope_key = $1 FOR UPDATE', [body.scopeKey]);
+        'SELECT gate_version FROM resource_automation_gate_heads WHERE scope_key = $1 FOR UPDATE', [scopeKey]);
     const currentVersion = insertedHead.rowCount ? 0 : Number(head.rows[0].gate_version);
-    const current = await latestGate(client, body.scopeKey);
+    const current = await latestGate(client, scopeKey);
     if (currentVersion !== body.expectedGateVersion) throw new AutomationError('GATE_VERSION_CONFLICT', currentVersion);
 
     let policyRevisionId: string | null = null;
     let afterMessageId: number | null = null;
     if (isSource) {
-        if (body.mode === 'shadow') {
+        if (body.mode !== 'paused') {
             if (body.afterMessageId === undefined || !Number.isSafeInteger(body.afterMessageId) || body.afterMessageId < 0
                 || body.policyRevisionId === undefined) throw new AutomationError('INVALID_INPUT');
             policyRevisionId = body.policyRevisionId;
@@ -107,7 +127,10 @@ export async function setGate(client: PoolClient, body: GateInput, requestId: st
                     `SELECT scope FROM resource_source_policy_revisions
                      WHERE source_id = $1 AND id = $2 FOR SHARE`, [sourceId, policyRevisionId]);
                 if (!policy.rowCount) throw new AutomationError('NOT_FOUND');
-                if (policy.rows[0].scope.siteKey !== 'default') throw new AutomationError('INVALID_INPUT');
+                const siteKey = policy.rows[0].scope?.siteKey;
+                if (typeof siteKey !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(siteKey)) {
+                    throw new AutomationError('INVALID_INPUT');
+                }
             }
             const priorWatermark = Number(current?.after_message_id ?? 0);
             const sourceWatermark = await client.query<{ cursor: string }>(
@@ -127,10 +150,10 @@ export async function setGate(client: PoolClient, body: GateInput, requestId: st
     await client.query(`INSERT INTO resource_automation_gate_events
         (scope_key, gate_version, previous_version, mode, policy_revision_id, after_message_id, actor, reason, request_id)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [body.scopeKey, nextVersion, currentVersion, body.mode, policyRevisionId, afterMessageId, ACTOR, body.reason, requestId]);
-    await client.query('UPDATE resource_automation_gate_heads SET gate_version = $2 WHERE scope_key = $1', [body.scopeKey, nextVersion]);
+    [scopeKey, nextVersion, currentVersion, body.mode, policyRevisionId, afterMessageId, ACTOR, body.reason, requestId]);
+    await client.query('UPDATE resource_automation_gate_heads SET gate_version = $2 WHERE scope_key = $1', [scopeKey, nextVersion]);
     return {
-        scopeKey: body.scopeKey,
+        scopeKey,
         gateVersion: nextVersion,
         mode: body.mode,
         policyRevisionId,
@@ -237,5 +260,112 @@ export async function lockShadowGates(client: PoolClient, sourceId: string): Pro
         policy,
         afterMessageId: Number(sourceGate.after_message_id),
         now: time.rows[0].now,
+    };
+}
+
+export interface ActionGateInput {
+    scopeKey: string;
+    action: AutomationAction;
+    /** 受评目标（来源 ID）；limited 档的确定性分桶依赖它。 */
+    targetId?: string | null;
+    /** 来源所属站点键；来源作用域继承站点档位时使用，默认 default。 */
+    siteKey?: string | null;
+    now?: string;
+}
+
+export interface ActionGateDecision {
+    decision: GrayDecision;
+    reason: GrayReasonCode;
+    scopeKey: string;
+    action: AutomationAction;
+    stage: GrayStage;
+    rolloutPercent: number;
+    bucket: number | null;
+    inherited: boolean;
+    newSource: boolean;
+    gateMode: GateMode;
+}
+
+/**
+ * 按 (作用域 × 动作) 判定闸门。
+ *
+ * 判定顺序：
+ * 1. 闸门模式上限：作用域链（global → site:{siteKey} → source:{uuid}）上的闸门模式取最严一档，
+ *    缺失记录按 paused 处理（失败关闭，与 lockShadowGates 一致）。
+ * 2. 灰度分档：来源作用域必须有自己的灰度记录，否则不继承许可（继承到的档位上限压到 shadow）。
+ * 3. 档位语义：off → 拒绝；shadow → 只读建议（人工复核）；limited → 确定性百分比灰度；
+ *    full → 放行。黑名单优先于白名单与百分比。
+ * 4. 回放门槛（§13.7）：允许真实执行（allow）之前，该动作对应的 AI 任务必须有一条
+ *    verdict='passed' 的回放评测；否则降级为人工复核并带原因码（不静默放行）。
+ */
+export async function resolveActionGate(client: PoolClient, input: ActionGateInput): Promise<ActionGateDecision> {
+    const scope = parseGrayScopeKey(input.scopeKey);
+    const now = input.now ?? (await client.query<{ now: string }>('SELECT clock_timestamp()::text AS now')).rows[0].now;
+
+    let gateMode: GateMode = 'full';
+    for (const scopeKey of grayScopeChain(scope, input.siteKey)) {
+        const gate = await latestGate(client, scopeKey);
+        gateMode = stricterGateMode(gateMode, (gate?.mode ?? 'paused') as GateMode);
+    }
+    if (gateMode === 'paused') {
+        return {
+            decision: 'deny', reason: 'GATE_PAUSED', scopeKey: scope.scopeKey, action: input.action,
+            stage: 'off', rolloutPercent: 0, bucket: null, inherited: false,
+            newSource: scope.kind === 'source', gateMode,
+        };
+    }
+
+    const own = await findEffectiveGrayRelease(client, scope.scopeKey, input.action, now);
+    const ancestors: GrayCandidate[] = [];
+    for (const ancestor of grayScopeAncestors(scope, input.siteKey)) {
+        const record = await findEffectiveGrayRelease(client, ancestor, input.action, now);
+        if (record) {
+            ancestors.push({
+                scopeKey: record.scopeKey, stage: record.stage, rolloutPercent: record.rolloutPercent,
+                allowList: record.allowList, denyList: record.denyList,
+            });
+        }
+    }
+    const selection = selectGrayStage({
+        scopeKind: scope.kind,
+        own: own ? {
+            scopeKey: own.scopeKey, stage: own.stage, rolloutPercent: own.rolloutPercent,
+            allowList: own.allowList, denyList: own.denyList,
+        } : null,
+        ancestors,
+        cap: gateMode,
+    });
+    const outcome = decideGrayStage({
+        stage: selection.stage,
+        rolloutPercent: selection.record?.rolloutPercent ?? 0,
+        allowList: selection.record?.allowList ?? [],
+        denyList: selection.record?.denyList ?? [],
+        targetId: input.targetId ?? null,
+        scopeKey: scope.scopeKey,
+        action: input.action,
+        newSource: selection.newSource,
+    });
+    // 回放门槛：模型或提示词变化先回放评测再灰度。没有通过的回放评测时降级为人工复核。
+    const replayTask = GRAY_ACTION_AI_TASK[input.action];
+    let reason: GrayReasonCode = outcome.reason;
+    let decision: GrayDecision = outcome.decision;
+    if (decision === 'allow' && replayTask) {
+        const status = await checkReplayGate(client, { task: replayTask, modelDigest: null, promptVersion: null });
+        if (!status.passed) {
+            decision = 'review';
+            reason = (status.code ?? EVALUATION_CODES.required) as GrayReasonCode;
+        }
+    }
+    return {
+        ...outcome,
+        decision,
+        reason,
+        scopeKey: scope.scopeKey,
+        action: input.action,
+        stage: selection.stage,
+        rolloutPercent: selection.record?.rolloutPercent ?? 0,
+        inherited: selection.inherited,
+        newSource: selection.newSource,
+        gateMode,
     };
 }

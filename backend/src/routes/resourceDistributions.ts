@@ -10,6 +10,12 @@ import {
     getResourceDistributionPlan,
     listResourceDistributionPlans,
 } from '../services/resource/distributionPlanService.js';
+import {
+    readRoute,
+    switchRoute,
+    type RouteState,
+} from '../services/resource/distributionExecutionService.js';
+import { hashWebSessionToken } from '../services/webSessionStore.js';
 
 const router = Router();
 router.use((req, res, next) => {
@@ -27,9 +33,12 @@ function accounts(req: Request): DistributionAccount[] {
 
 function workerStatus(req: Request) {
     const active = accounts(req);
+    // 运行模式由启动侧决定：真实账号=active，验收模拟账号=demo，没有可用账号=disabled。
+    const declared = req.app.locals.distributionMode as 'active' | 'demo' | 'disabled' | undefined;
+    const mode = active.length ? (declared ?? 'active') : 'disabled';
     return {
         workerEnabled: active.length > 0,
-        mode: active.length ? 'demo' : 'disabled',
+        mode,
         accounts: active.map(account => ({ id: account.id, provider: account.provider.name, name: account.name })),
     };
 }
@@ -87,5 +96,46 @@ for (const action of ['check', 'repair']) {
         } catch (error) { return sendError(res, error); }
     });
 }
+
+/**
+ * 执行路由切换（网盘契约 §4）。
+ *
+ * 这是存量接管与回退的**唯一生产入口**：路由表此前只有测试在写，
+ * 导致路由永远停在 `legacy`，`draining`/`paused` 两态在生产上不可达。
+ * 切换与回退都会递增代次，代次是跨代写入的唯一判据。
+ */
+router.post('/execution-routes/:sourceType/:sourceId/:action/switch', async (req: Request, res: Response) => {
+    try {
+        const body = (req.body ?? {}) as { routeState?: string; reason?: string; requestId?: string };
+        const routeState = typeof body.routeState === 'string' ? body.routeState.trim() : '';
+        if (!['legacy', 'draining', 'managed', 'paused'].includes(routeState)) {
+            throw new DistributionPlanError('路由状态无效', 400, 'INVALID_REQUEST');
+        }
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        if (!reason) throw new DistributionPlanError('必须提供切换理由', 400, 'INVALID_REQUEST');
+        const route = await switchRoute(pool, {
+            sourceType: req.params.sourceType,
+            sourceId: req.params.sourceId,
+            action: req.params.action,
+            routeState: routeState as RouteState,
+            actor: `web:${hashWebSessionToken(String(req.app.locals.sessionToken ?? '')).slice(0, 16)}`,
+            reason,
+            requestId: body.requestId,
+        });
+        return res.json({ route, requestId: res.locals.requestId });
+    } catch (error) { return sendError(res, error); }
+});
+
+/** 查询执行路由当前状态与代次。 */
+router.get('/execution-routes/:sourceType/:sourceId/:action', async (req: Request, res: Response) => {
+    try {
+        const route = await readRoute(pool, {
+            sourceType: req.params.sourceType,
+            sourceId: req.params.sourceId,
+            action: req.params.action,
+        });
+        return res.json({ route, requestId: res.locals.requestId });
+    } catch (error) { return sendError(res, error); }
+});
 
 export default router;

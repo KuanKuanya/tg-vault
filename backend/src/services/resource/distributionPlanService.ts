@@ -5,6 +5,9 @@ import { pool } from '../../db/index.js';
 import type { PanErrorCode } from '../pan/panErrors.js';
 import type { PanProviderName, TransferMode } from '../pan/panProvider.js';
 import { maxDistributionFiles, readDistributionFiles, type CancellationCode, type DistributionAssetSet } from './distributionEligibility.js';
+import { distributionAccountGateOf } from './distributionAccountGate.js';
+import { assertNotFrozen, FreezeBlockedError, resolveCandidateFreezeScopes } from './freezeGate.js';
+import { assertBrandedValidationPassed } from './brandedValidationGate.js';
 import type { DistributionTarget } from './distributionStateMachine.js';
 import { normalizeRelativePath } from './manifestService.js';
 
@@ -54,6 +57,29 @@ export class DistributionPlanError extends Error {
         this.name = 'DistributionPlanError';
         this.statusCode = statusCode;
     }
+}
+
+/**
+ * 单个分发计划允许的最大目标数（M7-S2：放开原来「最多 2 个」的硬上限）。
+ *
+ * 上限仍然是硬闸门，只是可配置：超过上限必须以稳定错误码 `DISTRIBUTION_TARGET_LIMIT_EXCEEDED` 拒绝，
+ * 绝不静默截断目标列表。
+ */
+export const MAX_DISTRIBUTION_TARGETS = 8;
+
+/** 环境变量覆盖上限：必须是 1～64 的整数，非法配置直接失败（不猜、不静默回退）。 */
+export function distributionMaxTargets(): number {
+    const raw = process.env.DISTRIBUTION_MAX_TARGETS;
+    if (raw === undefined || raw.trim() === '') return MAX_DISTRIBUTION_TARGETS;
+    const value = raw.trim();
+    if (!/^[1-9]\d*$/.test(value)) {
+        throw new DistributionPlanError('DISTRIBUTION_MAX_TARGETS is invalid', 500, 'INVALID_DISTRIBUTION_CONFIG');
+    }
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed > 64) {
+        throw new DistributionPlanError('DISTRIBUTION_MAX_TARGETS is invalid', 500, 'INVALID_DISTRIBUTION_CONFIG');
+    }
+    return parsed;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -119,7 +145,11 @@ function normalizeInput(input: CreateDistributionPlanInput) {
         if (!sourceRef.shareId) throw new DistributionPlanError('sourceRef.shareId is required');
     }
     const rawTargets = input.targets;
-    if (!Array.isArray(rawTargets) || rawTargets.length < 1 || rawTargets.length > 2) throw new DistributionPlanError('targets must contain one or two entries');
+    const maxTargets = distributionMaxTargets();
+    if (!Array.isArray(rawTargets) || rawTargets.length < 1) throw new DistributionPlanError('targets must contain at least one entry');
+    if (rawTargets.length > maxTargets) {
+        throw new DistributionPlanError(`targets must not contain more than ${maxTargets} entries`, 400, 'DISTRIBUTION_TARGET_LIMIT_EXCEEDED');
+    }
     const targets = rawTargets.map((target, index) => {
         if (!target || (target.provider !== 'baidu' && target.provider !== 'quark')) throw new DistributionPlanError(`targets[${index}].provider is invalid`);
         if (target.transferMode !== 'REMOTE_COPY' && target.transferMode !== 'STAGED_TRANSFER') throw new DistributionPlanError(`targets[${index}].transferMode is invalid`);
@@ -133,6 +163,76 @@ function normalizeInput(input: CreateDistributionPlanInput) {
     const targetKeys = targets.map(target => `${target.provider}\0${target.storageAccountId}\0${target.targetFolder}`);
     if (new Set(targetKeys).size !== targetKeys.length) throw new DistributionPlanError('targets contain duplicates');
     return { candidateId, assetSetId, sourceRef, publishPolicy, idempotencyKey, targets };
+}
+
+interface NormalizedTarget {
+    provider: PanProviderName;
+    storageAccountId: string;
+    targetFolder: string;
+    transferMode: TransferMode;
+}
+
+interface TargetAccountRow {
+    id: string;
+    name: string;
+    type: string;
+    status: string | null;
+    is_active: boolean | null;
+    max_concurrent_targets: number | null;
+}
+
+/** PostgreSQL「列不存在」错误码：迁移未应用时必须明确失败，不得静默放行。 */
+function isMissingColumn(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && (error as { code?: string }).code === '42703';
+}
+
+/**
+ * 校验分发目标对应的存储账号（M7-S2 多账号 + P0-01 统一分发写入检查）。
+ *
+ * - 账号必须存在且类型与目标 provider 一致（沿用既有 `TARGET_ACCOUNT_MISMATCH` 语义）；
+ * - 同一账号在同一个计划里承载的目标数不得超过 `storage_accounts.max_concurrent_targets`；
+ * - **账号必须处于可接收新写入的状态**（P0-01）：暂停 / 排空 / 禁用的账号一律拒绝建计划，
+ *   闸门判定与 worker 领取用的是同一份实现（`distributionAccountGate`）；
+ * - 读不到账号行或列不存在时**明确失败**（`ACCOUNT_LIMIT_CONFIG_MISSING`），绝不静默放行。
+ */
+async function assertTargetAccounts(client: pg.PoolClient, targets: NormalizedTarget[]) {
+    const accountIds = [...new Set(targets.map(target => target.storageAccountId))];
+    let rows: TargetAccountRow[];
+    try {
+        const result = await client.query<TargetAccountRow>(
+            `SELECT id, name, type, status, is_active, max_concurrent_targets FROM storage_accounts WHERE id = ANY($1::uuid[]) FOR SHARE`, [accountIds]);
+        rows = result.rows;
+    } catch (error) {
+        if (isMissingColumn(error)) {
+            throw new DistributionPlanError('storage account concurrency limit is not configured', 500, 'ACCOUNT_LIMIT_CONFIG_MISSING');
+        }
+        throw error;
+    }
+    const byId = new Map(rows.map(row => [String(row.id), row]));
+    for (const target of targets) {
+        const row = byId.get(target.storageAccountId);
+        if (!row || row.type !== target.provider) {
+            throw new DistributionPlanError(`${target.provider} storage account not found`, 409, 'TARGET_ACCOUNT_MISMATCH');
+        }
+        // P0-01：暂停 / 排空 / 禁用的账号不得接收新的分发写入，建计划阶段直接拒绝。
+        const gate = distributionAccountGateOf(row);
+        if (gate.code) {
+            throw new DistributionPlanError(gate.detail ?? 'storage account cannot accept new distribution writes',
+                409, gate.code);
+        }
+    }
+    const counts = new Map<string, number>();
+    for (const target of targets) counts.set(target.storageAccountId, (counts.get(target.storageAccountId) ?? 0) + 1);
+    for (const [accountId, count] of counts) {
+        const limit = Number(byId.get(accountId)?.max_concurrent_targets);
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+            throw new DistributionPlanError('storage account concurrency limit is not configured', 500, 'ACCOUNT_LIMIT_CONFIG_MISSING');
+        }
+        if (count > limit) {
+            throw new DistributionPlanError(`storage account cannot carry more than ${limit} distribution targets`,
+                409, 'ACCOUNT_TARGET_LIMIT_EXCEEDED');
+        }
+    }
 }
 
 async function getMatchingExistingPlan(client: pg.PoolClient, idempotencyKey: string, normalized: ReturnType<typeof normalizeInput>) {
@@ -263,12 +363,23 @@ export async function createResourceDistributionPlan(input: CreateDistributionPl
         const candidate = await client.query(`SELECT status FROM resource_candidates WHERE id = $1 FOR SHARE`, [normalized.candidateId]);
         if (!candidate.rowCount) throw new DistributionPlanError('candidate does not exist', 404, 'CANDIDATE_NOT_FOUND');
         if (candidate.rows[0].status !== 'approved') throw new DistributionPlanError('candidate must be approved', 409, 'CANDIDATE_NOT_APPROVED');
+        // P0-02：冻结的内容不得再新建分发计划（权威事实来自 resource_freeze_records）。
+        try {
+            await assertNotFrozen(client, await resolveCandidateFreezeScopes(client, normalized.candidateId));
+        } catch (error) {
+            if (error instanceof FreezeBlockedError) {
+                throw new DistributionPlanError(error.message, 409, 'FROZEN_BLOCKED');
+            }
+            throw error;
+        }
         const assetSet = await client.query<DistributionAssetSet>(`SELECT id, kind, status, is_current, manifest_version, content_fingerprint FROM resource_asset_sets
             WHERE id = $1 AND candidate_id = $2 FOR SHARE`, [normalized.assetSetId, normalized.candidateId]);
         if (!assetSet.rowCount) throw new DistributionPlanError('asset set does not belong to candidate', 404, 'ASSET_SET_NOT_FOUND');
         const assets = assetSet.rows[0];
         if (assets.status !== 'READY') throw new DistributionPlanError('asset set must be READY', 409, 'ASSET_SET_NOT_READY');
         if (!assets.is_current) throw new DistributionPlanError('asset set must be current', 409, 'ASSET_SET_NOT_CURRENT');
+        // 未通过成品校验的 BRANDED 成品不得分发（总方案 §8.5）。
+        await assertBrandedValidationPassed(normalized.assetSetId, client, '分发');
         const remoteCopy = normalized.targets.some(target => target.transferMode === 'REMOTE_COPY');
         if (remoteCopy) {
             if (assets.kind !== 'ORIGINAL') throw new DistributionPlanError('REMOTE_COPY is only allowed for ORIGINAL asset sets');
@@ -283,11 +394,7 @@ export async function createResourceDistributionPlan(input: CreateDistributionPl
         if (asset.files.some(file => !file.fileId) && normalized.targets.some(target => target.transferMode === 'STAGED_TRANSFER')) {
             throw new DistributionPlanError('STAGED_TRANSFER requires a matching local file for every asset', 409, 'LOCAL_FILE_REQUIRED');
         }
-        for (const target of normalized.targets) {
-            const account = await client.query(`SELECT 1 FROM storage_accounts WHERE id = $1 AND type = $2 FOR SHARE`,
-                [target.storageAccountId, target.provider]);
-            if (!account.rowCount) throw new DistributionPlanError(`${target.provider} storage account not found`, 409, 'TARGET_ACCOUNT_MISMATCH');
-        }
+        await assertTargetAccounts(client, normalized.targets);
 
         const planResult = await client.query<PlanRow>(`INSERT INTO resource_distribution_plans
             (candidate_id, asset_set_id, asset_kind, source_ref, publish_policy, idempotency_key)

@@ -16,5 +16,10 @@ import { qbittorrent } from './qbittorrent';
 import { storageSettings } from './storageSettings';
 import { mcp } from './mcp';
 import { resourceAutomation } from './resourceAutomation';
+import { resourceChain, resourceReview } from './resourceChain';
+import { resourceSources } from './resourceSources';
+import { resourceImages } from './resourceImages';
+import { resourceScale } from './resourceScale';
+import { haloSync } from './haloSync';
 
-export default mergeCatalogs(base, { common, auth, files, errors: { ...errors, services: serviceErrors }, appCopy, management, storageAccount, storageSettings, qbittorrent, mcp, resourceAutomation }, remainingPages, redesign, uiAudit, botConnection);
+export default mergeCatalogs(base, { common, auth, files, errors: { ...errors, services: serviceErrors }, appCopy, management, storageAccount, storageSettings, qbittorrent, mcp, resourceAutomation, resourceChain, resourceReview, resourceSources, resourceImages, resourceScale, haloSync }, remainingPages, redesign, uiAudit, botConnection);

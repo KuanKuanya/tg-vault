@@ -3,13 +3,22 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { pool } from '../../db/index.js';
 import { transaction } from '../../db/transaction.js';
+import {
+    DEFAULT_VIDEO_BRANDING_LIMITS,
+    resolveVideoBrandingLimitsFromDatabase,
+    VideoBrandingLimitsError,
+    type VideoBrandingLimitDb,
+    type VideoBrandingLimitScope,
+    type VideoBrandingLimits,
+} from './videoBrandingLimits.js';
 
 const uuid = z.uuid().toLowerCase();
 const requestSchema = z.strictObject({
     candidateId: uuid,
     assetSetId: uuid,
     adAssetId: uuid,
-    insertAtSeconds: z.number().positive().lt(120).multipleOf(0.001),
+    // 插入点上限不再写死：实际上限取生效配额（默认 120 秒，与原硬编码一致）。
+    insertAtSeconds: z.number().positive().multipleOf(0.001),
 });
 
 type Request = z.infer<typeof requestSchema>;
@@ -42,8 +51,53 @@ export class VideoBrandingError extends Error {
     }
 }
 
-export const maxVideoBytes = 64 * 1024 * 1024;
+/**
+ * 默认视频字节上限（64 MiB）。
+ *
+ * 保留这个导出是为了兼容既有调用方；**运行时实际生效的上限取自生效配额**
+ * （库内配额 > 环境变量 > 该默认值），见 `resolveVideoLimits`。
+ */
+export const maxVideoBytes = DEFAULT_VIDEO_BRANDING_LIMITS.maxVideoBytes;
 export const activeCompositions = new Map<string, AbortController>();
+
+/**
+ * 解析生效中的视频处理配额（库内配额 → 环境变量 → 内置默认）。
+ *
+ * 读库失败**明确失败**（500 `VIDEO_QUOTA_LOOKUP_FAILED`），绝不静默回落默认值：
+ * 配额读不出来就不能假装「按默认放行」。
+ */
+export async function resolveVideoLimits(
+    db: Pick<Pool, 'query'> | PoolClient,
+    scope: VideoBrandingLimitScope = {},
+): Promise<VideoBrandingLimits> {
+    try {
+        return await resolveVideoBrandingLimitsFromDatabase(db as VideoBrandingLimitDb, scope);
+    } catch (error) {
+        if (error instanceof VideoBrandingLimitsError) throw new VideoBrandingError(500, error.code);
+        throw error;
+    }
+}
+
+/** 读取候选来源 id：配额作用域链需要它（来源级配额）。 */
+export async function resolveVideoCandidateSourceId(
+    db: Pick<Pool, 'query'> | PoolClient,
+    candidateId: string,
+): Promise<string | null> {
+    const { rows } = await db.query<{ sourceId: string | null }>(
+        `SELECT source_id AS "sourceId" FROM resource_candidates WHERE id = $1::uuid`,
+        [candidateId],
+    );
+    return rows[0]?.sourceId ?? null;
+}
+
+/** 按候选来源推导配额作用域链（来源级 → 全局）。 */
+export async function resolveVideoScopeForCandidate(
+    db: Pick<Pool, 'query'> | PoolClient,
+    candidateId: string,
+): Promise<VideoBrandingLimitScope> {
+    const sourceId = await resolveVideoCandidateSourceId(db, candidateId);
+    return { scopeType: 'source', scopeKey: sourceId ?? undefined };
+}
 
 const selectReceipt = `SELECT job.id AS "processingTaskId", job.state, job.output_set_id AS "outputAssetSetId",
     job.last_error_code AS "lastErrorCode" FROM resource_processing_jobs job JOIN transfer_tasks task
@@ -65,7 +119,12 @@ export async function lockVideoCandidate(client: PoolClient, candidateId: string
     return candidate.revision;
 }
 
-export async function videoSnapshot(client: PoolClient, request: Request, candidateRevision: string): Promise<VideoSnapshot> {
+export async function videoSnapshot(
+    client: PoolClient,
+    request: Request,
+    candidateRevision: string,
+    limits?: VideoBrandingLimits,
+): Promise<VideoSnapshot> {
     const { candidateId, assetSetId, adAssetId, insertAtSeconds } = request;
     const { rows } = await client.query<VideoAsset>(`SELECT asset.id AS "assetId", asset.file_id AS "fileId",
         indexed.xmin::text AS revision, asset.relative_path AS "relativePath", asset.sha256,
@@ -81,7 +140,9 @@ export async function videoSnapshot(client: PoolClient, request: Request, candid
     const source = rows.find(row => row.role === 'FILE');
     const ad = rows.find(row => row.role === 'AD_INSERT');
     if (!source || !ad || source.fileId === ad.fileId) throw new VideoBrandingError(409, 'INVALID_VIDEO_ASSETS');
-    if (source.sizeBytes + ad.sizeBytes > maxVideoBytes) throw new VideoBrandingError(413, 'VIDEO_TOO_LARGE');
+    // 字节上限取生效配额（库内 > 环境变量 > 默认 64 MiB），不再写死。
+    const effective = limits ?? await resolveVideoLimits(client, await resolveVideoScopeForCandidate(client, candidateId));
+    if (source.sizeBytes + ad.sizeBytes > effective.maxVideoBytes) throw new VideoBrandingError(413, 'VIDEO_TOO_LARGE');
     return { candidateId, assetSetId, adAssetId, insertAtSeconds, candidateRevision, source, ad };
 }
 
@@ -94,7 +155,12 @@ export async function enqueueVideoBranding(input: unknown, db: Pool = pool) {
         const revision = await lockVideoCandidate(client, request.candidateId);
         const { rows: [existing] } = await client.query<Receipt>(`${selectReceipt} AND task.id = $1 FOR UPDATE OF job, task`, [transferId]);
         if (existing && !['FAILED', 'CANCELLED'].includes(existing.state)) return existing;
-        const snapshot = await videoSnapshot(client, request, revision);
+        // 生效配额决定插入点与字节上限（默认值与原硬编码一致）。
+        const limits = await resolveVideoLimits(client, await resolveVideoScopeForCandidate(client, request.candidateId));
+        if (request.insertAtSeconds > limits.maxSourceDurationSeconds) {
+            throw new VideoBrandingError(400, 'VIDEO_INSERT_POINT_OUT_OF_RANGE');
+        }
+        const snapshot = await videoSnapshot(client, request, revision, limits);
         const pending = await client.query(`${selectReceipt} AND job.input_set_id = $1 AND job.state IN ('QUEUED', 'RUNNING')`, [request.assetSetId]);
         if (pending.rowCount) throw new VideoBrandingError(409, 'VIDEO_ALREADY_QUEUED');
         const jobId = existing?.processingTaskId ?? randomUUID();

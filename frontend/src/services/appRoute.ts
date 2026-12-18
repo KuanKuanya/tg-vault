@@ -11,6 +11,12 @@ export type AppRoute =
     | { kind: 'subscriptions'; needsReplace: boolean }
     | { kind: 'mcp'; needsReplace: boolean }
     | { kind: 'resource-candidates'; needsReplace: boolean }
+    | { kind: 'resource-automation'; needsReplace: boolean }
+    | { kind: 'resource-operations'; needsReplace: boolean }
+    | { kind: 'resource-chain'; needsReplace: boolean }
+    | { kind: 'resource-sources'; needsReplace: boolean }
+    | { kind: 'resource-images'; needsReplace: boolean }
+    | { kind: 'resource-scale'; needsReplace: boolean }
     | { kind: 'settings'; section: SettingsSectionId; needsReplace: boolean };
 
 const CATEGORY_PATHS: Record<FileCategory, string> = {
@@ -54,6 +60,12 @@ export function parseAppRoute(location: Pick<Location, 'pathname' | 'search'>): 
         return { kind: 'mcp', needsReplace: pathname === '/settings/mcp' };
     }
     if (pathname === '/resource-candidates') return { kind: 'resource-candidates', needsReplace: false };
+    if (pathname === '/resource-automation') return { kind: 'resource-automation', needsReplace: false };
+    if (pathname === '/resource-operations') return { kind: 'resource-operations', needsReplace: false };
+    if (pathname === '/resource-chain') return { kind: 'resource-chain', needsReplace: false };
+    if (pathname === '/resource-sources') return { kind: 'resource-sources', needsReplace: false };
+    if (pathname === '/resource-images') return { kind: 'resource-images', needsReplace: false };
+    if (pathname === '/resource-scale') return { kind: 'resource-scale', needsReplace: false };
     if (pathname.startsWith('/settings/')) {
         const section = SETTINGS_SECTIONS.find(item => item.id === pathname.slice('/settings/'.length));
         if (section) return { kind: 'settings', section: section.id, needsReplace: false };
@@ -75,6 +87,12 @@ export function appRouteHref(route: AppRoute): string {
     if (route.kind === 'subscriptions') return '/subscriptions';
     if (route.kind === 'mcp') return '/ai-access';
     if (route.kind === 'resource-candidates') return '/resource-candidates';
+    if (route.kind === 'resource-automation') return '/resource-automation';
+    if (route.kind === 'resource-operations') return '/resource-operations';
+    if (route.kind === 'resource-chain') return '/resource-chain';
+    if (route.kind === 'resource-sources') return '/resource-sources';
+    if (route.kind === 'resource-images') return '/resource-images';
+    if (route.kind === 'resource-scale') return '/resource-scale';
     const params = new URLSearchParams();
     if (route.folder) params.set('folder', route.folder);
     if (route.query) params.set('q', route.query);
@@ -91,6 +109,12 @@ export function routeForCategory(category: string, options: { folder?: string | 
     if (category === 'subscriptions') return { kind: 'subscriptions', needsReplace: false };
     if (category === 'mcp') return { kind: 'mcp', needsReplace: false };
     if (category === 'resource-candidates') return { kind: 'resource-candidates', needsReplace: false };
+    if (category === 'resource-automation') return { kind: 'resource-automation', needsReplace: false };
+    if (category === 'resource-operations') return { kind: 'resource-operations', needsReplace: false };
+    if (category === 'resource-chain') return { kind: 'resource-chain', needsReplace: false };
+    if (category === 'resource-sources') return { kind: 'resource-sources', needsReplace: false };
+    if (category === 'resource-images') return { kind: 'resource-images', needsReplace: false };
+    if (category === 'resource-scale') return { kind: 'resource-scale', needsReplace: false };
     if (category === 'settings') return routeForSettings('general');
     const safeCategory = isFileCategory(category) ? category : 'all';
     return filesRoute(safeCategory, options.folder ?? null, options.query ?? '', options.storage ?? null);

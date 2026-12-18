@@ -4,7 +4,9 @@
 
 本文是 `multi-pan-distribution-technical-plan.md` 的实现级补充。它把架构方案拆成可以独立开发、测试和验收的任务，供开发人员或其他 AI 直接执行。
 
-分发基础能力后的自动运营工作按 [AI 自动运营设计](ai-operations-design.md) 排期。影子评估不得直接改动 `resource_candidates.status`、创建分发计划或投递 Halo。
+分发基础能力后的自动运营工作按 [自动化资源运营平台总方案](automated-resource-operations-platform-plan.md) 的 M0～M7 排期；[AI 自动运营设计](ai-operations-design.md) 作为 A1 与放行门禁的背景参考。影子评估不得直接改动 `resource_candidates.status`、创建分发计划或投递 Halo。
+
+> **2026-12-16 说明**：§12 的 D-001～D-012 记录已交付/进行中的分发基础能力与历史任务拆分，保留为现状台账；新增设计、执行授权、旧任务接管与后续排期以 [总方案 §15](automated-resource-operations-platform-plan.md) 的 M0～M7 及五份实施契约（`resource-m1-migration-contract.md`、`resource-m1-ingest-contract.md`、`resource-m2-distribution-contract.md`、`resource-m2-halo-contract.md`、`resource-operations-console-contract.md`）为准，不要按旧任务编号排新阶段。
 
 部署阶段暂时使用单台物理机和单节点 Docker Compose。代码按未来多 Worker、多 API 副本和数据库主备的方式设计。应用不得依赖单进程内存状态来保证任务正确性。
 

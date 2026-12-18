@@ -113,6 +113,8 @@
     "tasks": "Задачи",
     "subscriptions": "Центр подписок",
     "resourceCandidates": "Проверка ресурсов",
+    "resourceOperations": "Рабочая панель",
+    "resourceAutomation": "Правила сбора",
     "collapse": "Свернуть боковую панель",
     "expand": "Развернуть боковую панель",
     "closeNavigation": "Закрыть меню навигации",
@@ -361,6 +363,7 @@
       "security": "Безопасность",
       "telegram": "Telegram",
       "storage": "Хранилище",
+      "halo": "Halo",
       "maintenance": "Обслуживание"
     },
     "general": {

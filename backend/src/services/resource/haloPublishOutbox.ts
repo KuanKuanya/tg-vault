@@ -5,6 +5,12 @@ import { pool } from '../../db/index.js';
 import { transaction } from '../../db/transaction.js';
 import type { ManualShare } from './manualShare.js';
 import { currentAssetJoins, eligibleDistributionTargets } from './publishSources.js';
+import {
+    assertNotFrozen,
+    candidateFrozenPredicate,
+    FreezeBlockedError,
+    resolveCandidateFreezeScopes,
+} from './freezeGate.js';
 
 type Db = Pick<Pool, 'connect' | 'query'>;
 const outboxStates = ['pending', 'processing', 'succeeded', 'failed', 'dead', 'superseded'] as const;
@@ -24,10 +30,12 @@ interface HaloPublishReceipt {
 }
 
 interface HaloPublishEvent extends HaloPublishReceipt {
-    asset_set_id: string;
+    asset_set_id: string | null;
     idempotency_key: string;
     payload: HaloPublishPayload;
     result: HaloPublishResult | null;
+    /** 协议版本：1 = 候选旧协议，>=2 = 发布绑定协议（旧路径不得领取，见发布契约 §2.1）。 */
+    protocol_version: number;
 }
 
 export type HaloPublishSource = {
@@ -63,6 +71,8 @@ export interface ClaimedHaloPublish {
     payload: HaloPublishPayload;
     attempts: number;
     leaseToken: string;
+    /** 候选 ID：冻结闸门按候选解析冻结范围（P0-02）。 */
+    candidateId: string;
 }
 
 export interface HaloPublishResult {
@@ -87,6 +97,34 @@ function digest(value: unknown): string {
     return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 }
 
+const LOCAL_RESOURCE_COVER_PATH = /^\/thumbnails\/resource_[a-f0-9]{24}\.webp$/;
+
+function publicMediaOrigin(env: NodeJS.ProcessEnv) {
+    for (const value of [env.PUBLIC_MEDIA_BASE_URL, env.CORS_ORIGIN, env.VITE_API_URL]) {
+        if (!value) continue;
+        for (const entry of value.split(',')) {
+            try {
+                const url = new URL(entry.trim());
+                if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) {
+                    return url.origin;
+                }
+            } catch { /* ignore invalid candidates */ }
+        }
+    }
+    return null;
+}
+
+/** Resolves generic resource covers to absolute URLs that the public Halo site can load. */
+export function publishedCoverUrl(raw: string | null, env: NodeJS.ProcessEnv = process.env) {
+    const value = raw?.trim();
+    if (!value) return null;
+    if (LOCAL_RESOURCE_COVER_PATH.test(value)) {
+        const origin = publicMediaOrigin(env);
+        return origin ? `${origin}${value}` : null;
+    }
+    return /^https:\/\//i.test(value) ? value : null;
+}
+
 async function currentSnapshot(client: PoolClient, candidateId: string) {
     const { rows } = await client.query(
         `SELECT c.title, c.description, c.resource_type, c.category, c.tags,
@@ -97,23 +135,31 @@ async function currentSnapshot(client: PoolClient, candidateId: string) {
                CASE WHEN manual.revision IS NULL THEN (SELECT jsonb_agg(jsonb_build_object(
                    'provider', provider, 'fileId', provider_item_id, 'shareId', share_id, 'shareUrl', share_url,
                    'extractionCode', extraction_code, 'revision', share_revision, 'healthStatus', health
-               ) ORDER BY id) FROM (${eligibleDistributionTargets}) eligible) END AS sources
+               ) ORDER BY id) FROM (${eligibleDistributionTargets}) eligible) END AS sources,
+               (SELECT jsonb_agg(jsonb_build_object(
+                   'provider', provider, 'fileId', folder, 'shareId', COALESCE(share_id, id::text), 'shareUrl', share_url,
+                   'extractionCode', extraction_code, 'revision', share_revision::text, 'healthStatus', 'READY'
+               ) ORDER BY provider, id)
+               FROM resource_cloud_shares
+               WHERE candidate_id = c.id AND state = 'ready' AND share_url IS NOT NULL) AS cloud_shares
         FROM resource_candidates c
         ${currentAssetJoins}
         WHERE c.id = $1 AND c.status = 'approved'`, [candidateId],
     );
     const candidate = rows[0];
     if (!candidate) throw new HaloPublishOutboxError('只有已审核通过的候选可以发布', 409, 'CANDIDATE_NOT_APPROVED');
-    if (!candidate.asset_set_id) throw new HaloPublishOutboxError('候选没有当前 READY 资产集', 409, 'ASSET_SET_NOT_READY');
-    const sources: HaloPublishSource[] = candidate.manual_shares?.map((share: ManualShare) => ({
-        provider: share.provider, shareUrl: share.url, extractionCode: share.extractionCode,
-        healthStatus: 'MANUALLY_CONFIRMED', revision: candidate.revision, expiresAt: candidate.expires_at.toISOString(),
-    })) ?? candidate.sources;
-    if (!sources?.length) throw new HaloPublishOutboxError('当前资产集没有有效分享来源', 409, 'NO_HEALTHY_SHARE');
+    const sources: HaloPublishSource[] = candidate.manual_shares
+        ? candidate.manual_shares.map((share: ManualShare) => ({
+            provider: share.provider, shareUrl: share.url, extractionCode: share.extractionCode,
+            healthStatus: 'MANUALLY_CONFIRMED', revision: candidate.revision, expiresAt: candidate.expires_at.toISOString(),
+        }))
+        : candidate.sources?.length ? candidate.sources : (candidate.cloud_shares ?? []);
+    if (!sources?.length) throw new HaloPublishOutboxError('当前没有可发布的分享来源', 409, 'NO_HEALTHY_SHARE');
     const collectedLink = /(?:pan\.quark\.cn|(?:pan|yun)\.baidu\.com|t\.me|telegram\.me)\.?\//i;
     if ([candidate.title, candidate.description].some(value => value && collectedLink.test(value))) {
         throw new HaloPublishOutboxError('请先清理标题和简介中的推广或网盘链接', 409, 'REVIEW_LINKS');
     }
+    const coverUrl = publishedCoverUrl(candidate.cover_url);
     const resource: HaloPublishPayload['resource'] = {
         title: candidate.title,
         description: candidate.description,
@@ -123,15 +169,18 @@ async function currentSnapshot(client: PoolClient, candidateId: string) {
         releaseYear: candidate.release_year,
         version: candidate.resource_version,
         platform: candidate.platform,
-        coverUrl: /^https:\/\//i.test(candidate.cover_url) && !collectedLink.test(candidate.cover_url) ? candidate.cover_url : null,
+        coverUrl: coverUrl && !collectedLink.test(coverUrl) ? coverUrl : null,
     };
     const externalKey = `tg-vault:candidate:${candidateId}`;
-    const candidateVersion = digest({ externalKey, ...resource });
+    // Bump the schema revision when the Halo import DTO changes so previously delivered
+    // events enqueue under a fresh idempotency key instead of conflicting on replay.
+    const candidateVersion = digest({ schema: 'halo-import-v2', externalKey, ...resource });
     const sourceRevision = digest(sources);
-    const assetSetVersion = candidate.asset_set_version;
+    const assetSetVersion = Number.isSafeInteger(candidate.asset_set_version) && candidate.asset_set_version > 0
+        ? candidate.asset_set_version : 1;
     const idempotencyKey = `halo:resource:${candidateId}:${candidateVersion.slice(7)}:${assetSetVersion}:${sourceRevision.slice(7)}`;
     const payload: HaloPublishPayload = { externalKey, candidateVersion, assetSetVersion, resource, sources };
-    return { payload, assetSetId: candidate.asset_set_id, sourceRevision, idempotencyKey };
+    return { payload, assetSetId: candidate.asset_set_id ?? null, sourceRevision, idempotencyKey };
 }
 
 export function haloPublishReceipt(event: HaloPublishEvent): HaloPublishReceipt {
@@ -152,12 +201,24 @@ export async function createHaloPublishEvent(input: unknown, db: Db = pool): Pro
     const candidateId = checkedId(input);
     return transaction(db, async client => {
         await client.query('SELECT id FROM resource_candidates WHERE id = $1 FOR UPDATE', [candidateId]);
+        // P0-02：冻结的内容不得再入队发布。
+        try {
+            await assertNotFrozen(client, await resolveCandidateFreezeScopes(client, candidateId));
+        } catch (error) {
+            if (error instanceof FreezeBlockedError) {
+                throw new HaloPublishOutboxError(error.message, 409, 'FROZEN_BLOCKED');
+            }
+            throw error;
+        }
         const { assetSetId, sourceRevision, idempotencyKey, payload } = await currentSnapshot(client, candidateId);
         const inserted = await client.query<HaloPublishEvent>(
             `INSERT INTO resource_halo_publish_outbox
                 (candidate_id, candidate_version, asset_set_id, asset_set_version, source_revision, idempotency_key, payload)
              VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-             ON CONFLICT (idempotency_key) DO UPDATE SET requested_at = clock_timestamp() RETURNING *`,
+             ON CONFLICT (idempotency_key) DO UPDATE SET requested_at = CASE
+                 WHEN resource_halo_publish_outbox.state IN ('pending', 'failed', 'dead') THEN clock_timestamp()
+                 ELSE resource_halo_publish_outbox.requested_at END
+             RETURNING *`,
             [candidateId, payload.candidateVersion, assetSetId, payload.assetSetVersion, sourceRevision, idempotencyKey, JSON.stringify(payload)],
         );
         const event = inserted.rows[0];
@@ -197,6 +258,9 @@ export async function retryHaloPublishEvent(input: unknown, db: Db = pool) {
             'SELECT * FROM resource_halo_publish_outbox WHERE id = $1 FOR UPDATE', [id],
         );
         if (!event) throw new HaloPublishOutboxError('发布事件不存在', 404, 'NOT_FOUND');
+        if (event.protocol_version !== 1) {
+            throw new HaloPublishOutboxError('新协议事件不使用旧重试路径', 409, 'NOT_LEGACY_EVENT');
+        }
         if (event.state !== 'failed' && event.state !== 'dead') {
             throw new HaloPublishOutboxError('仅失败事件可重试', 409, 'NOT_RETRYABLE');
         }
@@ -216,6 +280,8 @@ export async function claimHaloPublishEvent(db: Db = pool, leaseDurationMs = 60_
              JOIN resource_candidates candidate ON candidate.id = event.candidate_id
              WHERE ((event.state IN ('pending', 'failed') AND event.available_at <= now())
                 OR (event.state = 'processing' AND event.lease_expires_at <= now()))
+             AND event.protocol_version = 1
+             AND NOT ${candidateFrozenPredicate('event', 'candidate_id')}
              AND NOT EXISTS (SELECT 1 FROM resource_halo_publish_outbox active
                  WHERE active.candidate_id = event.candidate_id AND active.state = 'processing' AND active.lease_expires_at > now())
              ORDER BY event.available_at, event.created_at, event.id
@@ -243,6 +309,7 @@ export async function claimHaloPublishEvent(db: Db = pool, leaseDurationMs = 60_
             payload: current.payload,
             attempts: claimed.rows[0].attempts,
             leaseToken,
+            candidateId: String(row.candidate_id),
         };
     });
 }
@@ -275,13 +342,29 @@ async function settleFailure(event: ClaimedHaloPublish, error: unknown, options:
     return dead ? 'dead' : 'retrying';
 }
 
-export async function processOneHaloPublishEvent(
+/**
+ * 下发一个**已领取**的发布事件。
+ *
+ * 单独成一个函数是为了让「领取之后、发送之前」这道冻结闸门可以被独立验证：
+ * 冻结可能恰好发生在领取与发送之间（P0-02），此时事件已被租约持有，
+ * 只有发送前的复核才能挡住这一次下发。
+ */
+export async function sendClaimedHaloPublishEvent(
+    event: ClaimedHaloPublish,
     publisher: HaloPublisher,
     options: { db?: Db; retryBaseMs?: number; maxAttempts?: number } = {},
-): Promise<'empty' | 'succeeded' | 'retrying' | 'dead' | 'lease_lost'> {
+): Promise<'succeeded' | 'retrying' | 'dead' | 'lease_lost'> {
     const db = options.db || pool;
-    const event = await claimHaloPublishEvent(db);
-    if (!event) return 'empty';
+    // P0-02：发送前再核一次冻结台账——冻结可能发生在事件排队之后，
+    // 已排队但尚未发出的发布同样不得继续发送。
+    try {
+        await assertNotFrozen(db, await resolveCandidateFreezeScopes(db, event.candidateId));
+    } catch (error) {
+        if (!(error instanceof FreezeBlockedError)) throw error;
+        await settleFailure(event, { code: 'FROZEN_BLOCKED', retryable: false },
+            { db, retryBaseMs: options.retryBaseMs ?? 1_000, maxAttempts: options.maxAttempts ?? 8 });
+        return 'dead';
+    }
     let result: HaloPublishResult;
     try {
         result = await publisher.publish(event.payload, event.idempotencyKey);
@@ -289,6 +372,16 @@ export async function processOneHaloPublishEvent(
         return settleFailure(event, error, { db, retryBaseMs: options.retryBaseMs ?? 1_000, maxAttempts: options.maxAttempts ?? 8 });
     }
     return await settleSuccess(event, result, db) ? 'succeeded' : 'lease_lost';
+}
+
+export async function processOneHaloPublishEvent(
+    publisher: HaloPublisher,
+    options: { db?: Db; retryBaseMs?: number; maxAttempts?: number } = {},
+): Promise<'empty' | 'succeeded' | 'retrying' | 'dead' | 'lease_lost'> {
+    const db = options.db || pool;
+    const event = await claimHaloPublishEvent(db);
+    if (!event) return 'empty';
+    return sendClaimedHaloPublishEvent(event, publisher, options);
 }
 
 export async function listHaloPublishOutbox(filters: { state?: unknown; candidateIds?: string[]; limit: number; offset: number }, db: Db = pool) {
@@ -302,7 +395,7 @@ export async function listHaloPublishOutbox(filters: { state?: unknown; candidat
          SELECT ${ids ? 'DISTINCT ON (candidate_id)' : ''} id, candidate_id, candidate_version, asset_set_version,
                 source_revision, state, attempts, last_error_code, created_at, updated_at
          FROM resource_halo_publish_outbox
-         WHERE ($1::text IS NULL OR state = $1) AND ($4::uuid[] IS NULL OR candidate_id = ANY($4))
+         WHERE protocol_version = 1 AND ($1::text IS NULL OR state = $1) AND ($4::uuid[] IS NULL OR candidate_id = ANY($4))
          ${ids ? 'ORDER BY candidate_id, coalesce(requested_at, created_at) DESC, created_at DESC, id DESC' : ''}
          ) receipts ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`,
         [filters.state ?? null, filters.limit, filters.offset, ids?.map(checkedId) ?? null],

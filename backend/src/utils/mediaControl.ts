@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { constants, open } from 'node:fs/promises';
 import sharp from 'sharp';
+import { resolveFfprobeExecutable } from './ffmpegPath.js';
 
 function integerSetting(name: string, fallback: number, min: number, max: number): number {
     const value = Number(process.env[name]);
@@ -158,7 +159,7 @@ export interface MediaProbeData {
 }
 
 export async function probeMedia(filePath: string, signal?: AbortSignal): Promise<MediaProbeData> {
-    const output = await runMediaProcess(process.env.FFPROBE_PATH || 'ffprobe', [
+    const output = await runMediaProcess(resolveFfprobeExecutable(), [
         '-v', 'error', '-threads', String(mediaThreads), '-show_streams', '-show_format', '-of', 'json', ...mediaInputArgs,
     ], { inputPath: filePath, timeoutMs: mediaProbeTimeoutMs, signal });
     return JSON.parse(output) as MediaProbeData;

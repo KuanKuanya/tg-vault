@@ -46,15 +46,46 @@ import resourceSourcesRouter from './routes/resourceSources.js';
 import resourceAutomationRouter from './routes/resourceAutomation.js';
 import resourceCandidatesRouter from './routes/resourceCandidates.js';
 import resourcePublishRouter from './routes/resourcePublish.js';
-import { configuredHaloPublisher, startHaloPublishWorker } from './services/resource/haloPublishWorker.js';
+import resourcePublicationRouter from './routes/resourcePublication.js';
+import resourceOperationsRouter from './routes/resourceOperations.js';
+import resourceLifecycleRouter from './routes/resourceLifecycle.js';
+import { HaloSyncManager } from './services/resource/haloSyncManager.js';
+import { haloRouter } from './routes/haloSync.js';
+import { startCloudShares } from './services/resource/ownShareWorker.js';
+import { syncApprovedResources } from './services/resource/autoDistribution.js';
 import resourceProcessingRouter from './routes/resourceProcessing.js';
 import resourceVideoRouter from './routes/resourceVideo.js';
 import { startVideoBrandingWorker } from './services/resource/videoBrandingWorker.js';
 import resourceAdInsertionRouter from './routes/resourceAdInsertion.js';
+import resourceBrandAssetsRouter from './routes/resourceBrandAssets.js';
+import resourceAiRouter from './routes/resourceAi.js';
+import resourceImagesRouter from './routes/resourceImages.js';
+import resourceCostsRouter from './routes/resourceCosts.js';
+import resourceCollectorWebhooksRouter from './routes/resourceCollectorWebhooks.js';
+import { aiManager } from './services/resource/aiManager.js';
+import { assertPreviewPublic } from './services/resource/imagePublicPreviewService.js';
 import resourceAssetsRouter from './routes/resourceAssets.js';
 import resourceDistributionsRouter from './routes/resourceDistributions.js';
+import resourceMastersRouter from './routes/resourceMasters.js';
+import resourceDeliveryRouter from './routes/resourceDelivery.js';
+import resourceCollectionRouter from './routes/resourceCollection.js';
+import resourceChainRouter from './routes/resourceChain.js';
+import { startCollectionScheduler } from './services/resource/collectionScheduler.js';
+import { startParseWorker } from './services/resource/parseWorker.js';
+import { cloudSaveRouter } from './routes/resourceCloudSaves.js';
+import { configuredDrives } from './services/pan/cloudSave.js';
+import { DriveAccounts } from './services/pan/driveAccounts.js';
+import { quarkNative } from './services/pan/quarkNative.js';
+import { baiduNative } from './services/pan/baiduNative.js';
+import { startCloudSaves } from './services/resource/cloudSaveWorker.js';
 import { startDistributionScheduler } from './services/resource/distributionScheduler.js';
+import type { DistributionAccount } from './services/resource/distributionHealth.js';
 import { prepareAcceptanceAccounts } from './services/pan/acceptancePanProvider.js';
+import { resolveProductionDistributionAccounts } from './services/pan/productionPanProvider.js';
+import { registerProductionPanProviders } from './services/pan/productionPanProviderRegistration.js';
+import { snapshotOperationsMetrics } from './services/resource/operationsMetricsService.js';
+import { startInspectionScheduler, stopInspectionScheduler } from './services/resource/inspectionScheduler.js';
+import { startEditionTrackingWorker, stopEditionTrackingWorker } from './services/resource/editionTrackingWorker.js';
 
 dotenv.config();
 const runtimeConfigSummary = validateRuntimeConfig();
@@ -71,9 +102,18 @@ const updateChecker = createUpdateChecker({
     sendBotMessage: sendUpdateNotificationToUser,
 });
 let updateCheckTimer: ReturnType<typeof setInterval> | null = null;
-let haloWorker: ReturnType<typeof startHaloPublishWorker> | undefined;
+let metricsSnapshotTimer: ReturnType<typeof setInterval> | null = null;
 let distributionWorker: ReturnType<typeof startDistributionScheduler> | undefined;
+const cloudDrives = new DriveAccounts(pool, configuredDrives(), { quark: quarkNative, baidu: baiduNative });
+const haloManager = new HaloSyncManager(pool, running => { app.locals.haloPublishWorkerEnabled = running; });
+let cloudWorker: ReturnType<typeof startCloudSaves>;
+let cloudSharesWorker: ReturnType<typeof startCloudShares> | undefined;
 let videoWorker: ReturnType<typeof startVideoBrandingWorker> | undefined;
+let collectionWorker: ReturnType<typeof startCollectionScheduler> | undefined;
+let parseWorker: ReturnType<typeof startParseWorker> | undefined;
+let inspectionWorker: ReturnType<typeof startInspectionScheduler> | undefined;
+let editionTrackingWorker: ReturnType<typeof startEditionTrackingWorker> | undefined;
+let distributionAccounts: DistributionAccount[] = [];
 let readinessProbeTimer: ReturnType<typeof setInterval> | null = null;
 
 interface DependencyReadinessSnapshot {
@@ -190,6 +230,10 @@ app.use(helmet({
     hsts: { maxAge: 31536000, includeSubDomains: true },
 }));
 
+// M6 Webhook 采集入口：必须挂在全局 express.json() 之前，
+// 否则原始请求体已被 JSON 解析，HMAC 校验拿不到签名字节。
+app.use('/api/resource-webhooks', resourceCollectorWebhooksRouter);
+
 const parseJson = express.json({ limit: process.env.JSON_BODY_LIMIT || '2mb' });
 // One MiB of text can expand to six MiB when JSON escapes control characters.
 const parseMcpJson = express.json({ limit: '7mb' });
@@ -212,7 +256,23 @@ app.use('/api/mcp/admin', mcpAdminRouter);
 
 // 旧的静态链接也必须隔离上传内容，并在复用缓存前检查登录状态。
 app.use('/uploads', requireAuth, legacyMediaHandler(UPLOAD_DIR));
-app.use('/thumbnails', requireAuth, legacyMediaHandler(THUMBNAIL_DIR));
+// 资源封面由公开 Halo 站点直接引用；仅放行 TG Vault 生成的只读封面文件，其余缩略图仍需登录。
+const PUBLIC_RESOURCE_COVER = /^\/resource_[a-f0-9]{24}\.webp$/;
+app.use('/thumbnails', async (req, res, next) => {
+    if ((req.method !== 'GET' && req.method !== 'HEAD') || !PUBLIC_RESOURCE_COVER.test(req.path)) {
+        return requireAuth(req, res, next);
+    }
+    // M6：文件名白名单之外再查一次库——公开预览必须 active + authorized，且其 usage 仍为 approved；
+    // 任何数据库异常一律失败关闭（不得回落到「只凭文件名放行」）。
+    const token = req.path.replace(/^\//, '').replace(/\.webp$/, '');
+    try {
+        await assertPreviewPublic(pool, token);
+    } catch {
+        return requireAuth(req, res, next);
+    }
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return next();
+}, legacyMediaHandler(THUMBNAIL_DIR));
 
 // API 路由（需要认证）
 // 文件夹操作路由仅提供更具体的 batch-delete/rename-folder/move-folder 端点，需先挂载。
@@ -231,11 +291,24 @@ app.use('/api/resource-sources', resourceSourcesRouter);
 app.use('/api', resourceAutomationRouter);
 app.use('/api/resource-candidates', resourceCandidatesRouter);
 app.use('/api/resource-publish', resourcePublishRouter);
+app.use('/api/resource-publication', resourcePublicationRouter);
+app.use('/api/resource-operations', resourceOperationsRouter);
+app.use('/api/resource-lifecycle', resourceLifecycleRouter);
 app.use('/api/resource-processing', resourceProcessingRouter);
 app.use('/api/resource-processing', resourceVideoRouter);
 app.use('/api/resource-processing', resourceAdInsertionRouter);
+app.use('/api/resource-brand-assets', resourceBrandAssetsRouter);
+app.use('/api/resource-ai', resourceAiRouter);
+app.use('/api/resource-images', resourceImagesRouter);
+app.use('/api/resource-costs', resourceCostsRouter);
 app.use('/api/resource-assets', resourceAssetsRouter);
 app.use('/api/resource-distributions', resourceDistributionsRouter);
+app.use('/api/resource-masters', resourceMastersRouter);
+app.use('/api/resource-delivery', resourceDeliveryRouter);
+app.use('/api/resource-collection', resourceCollectionRouter);
+app.use('/api/resource-chain', resourceChainRouter);
+app.use('/api/resource-cloud-saves', cloudSaveRouter(pool, cloudDrives));
+app.use('/api/halo-sync', haloRouter(pool, haloManager));
 
 // 健康检查（不需要认证）
 let applicationReady = false;
@@ -316,7 +389,6 @@ async function startTelegramRuntime(telegramConfig: Awaited<ReturnType<typeof ap
 }
 
 async function initializeApplication(): Promise<void> {
-    const haloPublisher = configuredHaloPublisher(process.env);
     await assertDatabaseCurrent();
     // Recovery belongs to application startup, never to read-only schema checks.
     // No previous-process download attempt can remain live before workers start.
@@ -352,15 +424,47 @@ async function initializeApplication(): Promise<void> {
     const dependencies = await refreshDependencyReadiness();
     if (!dependencies.ready) throw new Error(dependencies.error || '依赖就绪检查失败');
     if (process.env.DISTRIBUTION_ACCEPTANCE_DEMO === 'true') {
-        const accounts = await prepareAcceptanceAccounts(pool);
-        distributionWorker = startDistributionScheduler(pool, accounts);
-        app.locals.distributionAccounts = accounts;
+        // 验收站：使用本机模拟账号，链路完全隔离（模拟实现自带硬校验）。
+        distributionAccounts = await prepareAcceptanceAccounts(pool);
+        app.locals.distributionMode = distributionAccounts.length ? 'demo' : 'disabled';
+    } else {
+        // 生产站：按真实存储账号解析分发账号（M2 #9：不再由单一环境变量决定分发能力）。
+        // 没有可用的生产提供方实现时账号列表为空：调度器仍然启动（租约回收照常运行），
+        // 但不会发起任何远端写入。
+        // M7-S2：先注册生产提供方工厂（运行时审计真实导出的契约，不符合契约的实现被拒绝注册）。
+        registerProductionPanProviders();
+        distributionAccounts = await resolveProductionDistributionAccounts(pool);
+        app.locals.distributionMode = distributionAccounts.length ? 'active' : 'disabled';
     }
-    if (haloPublisher) haloWorker = startHaloPublishWorker(haloPublisher);
+    distributionWorker = startDistributionScheduler(pool, distributionAccounts);
+    app.locals.distributionAccounts = distributionAccounts;
+    const haloRunning = await haloManager.reload();
     videoWorker = startVideoBrandingWorker();
-    app.locals.haloPublishWorkerEnabled = Boolean(haloWorker);
+    cloudWorker = startCloudSaves(pool, cloudDrives);
+    cloudSharesWorker = startCloudShares(pool, cloudDrives);
+    // M1 真实链路：采集调度器负责收件与游标推进，解析 Worker 负责异步解析与候选晋升。
+    collectionWorker = startCollectionScheduler(pool, { intervalMs: 5_000 });
+    parseWorker = startParseWorker(pool, { intervalMs: 3_000 });
+    // M5 AI 助手：默认关闭时轮询立即跳过（零外部请求），开启后才领取任务。
+    await aiManager.start();
+    // M3 巡检：分享健康到期检查 + 周期对账（对账必须注入 checker），以及断更巡检。
+    inspectionWorker = startInspectionScheduler(pool, {
+        accounts: distributionAccounts,
+        drives: cloudDrives,
+    });
+    editionTrackingWorker = startEditionTrackingWorker(pool);
+    app.locals.haloPublishWorkerEnabled = haloRunning;
+    void syncApprovedResources({ retryFailed: false }).then(summary => {
+        if (summary.queued || summary.events || summary.errors) {
+            console.log(`已审核资源自动同步完成: queued=${summary.queued}, events=${summary.events}, errors=${summary.errors}`);
+        }
+    }).catch(error => console.error('已审核资源启动同步失败:', error instanceof Error ? error.message : String(error)));
     readinessProbeTimer = setInterval(() => { void refreshDependencyReadiness(); }, 60_000);
     readinessProbeTimer.unref?.();
+    // M3 指标固化：每小时检查一次，当天已固化则跳过。
+    void ensureDailyMetricsSnapshot();
+    metricsSnapshotTimer = setInterval(() => { void ensureDailyMetricsSnapshot(); }, 60 * 60 * 1000);
+    metricsSnapshotTimer.unref?.();
     if (updateCheckEnabled) {
         const configuredInitialDelayMs = Number(process.env.UPDATE_CHECK_INITIAL_DELAY_MS || 30_000);
         const configuredIntervalMs = Number(process.env.UPDATE_CHECK_INTERVAL_MS || 6 * 60 * 60 * 1000);
@@ -374,6 +478,30 @@ async function initializeApplication(): Promise<void> {
             void updateChecker.checkNow();
         }, intervalMs);
         updateCheckTimer.unref?.();
+    }
+}
+
+/**
+ * 每日固化运营指标快照（总方案 §12.3「指标口径可回溯」）。
+ *
+ * - 统计日一律取数据库时钟（UTC 日），不用应用时钟；
+ * - 同一天只固化一次：先看快照表有没有当天的行，没有才写入；
+ * - 写入失败只记录日志，不影响服务启动与其它常驻任务。
+ */
+async function ensureDailyMetricsSnapshot(): Promise<void> {
+    try {
+        const day = await pool.query<{ day: string }>(
+            `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day`);
+        const snapshotDate = String(day.rows[0]?.day ?? '');
+        if (!snapshotDate) return;
+        const existing = await pool.query(
+            `SELECT 1 FROM resource_operational_metric_snapshots WHERE snapshot_date = $1::date LIMIT 1`,
+            [snapshotDate]);
+        if (existing.rowCount) return;
+        const written = await snapshotOperationsMetrics(snapshotDate, pool);
+        console.log(`已固化运营指标快照: ${snapshotDate} · ${written} 项`);
+    } catch (error) {
+        console.error('固化运营指标快照失败:', error instanceof Error ? error.message : String(error));
     }
 }
 
@@ -414,12 +542,17 @@ async function shutdown(signal: string) {
     updateCheckTimer = null;
     if (readinessProbeTimer) clearInterval(readinessProbeTimer);
     readinessProbeTimer = null;
+    if (metricsSnapshotTimer) clearInterval(metricsSnapshotTimer);
+    metricsSnapshotTimer = null;
     const forceTimer = setTimeout(() => process.exit(1), 30_000);
     forceTimer.unref();
     stopMcpUploads();
     stopMcpFileBatches();
     await Promise.allSettled([
-        stopTelegramBot(), shutdownTelegramUserClientPool(), stopQbTasks(), haloWorker?.stop(), distributionWorker?.stop(), videoWorker?.stop(),
+        stopTelegramBot(), shutdownTelegramUserClientPool(), stopQbTasks(), haloManager.stop(), distributionWorker?.stop(),
+        videoWorker?.stop(), cloudWorker?.stop(), cloudSharesWorker?.stop(),
+        collectionWorker?.stop(), parseWorker?.stop(),
+        stopInspectionScheduler(), stopEditionTrackingWorker(), aiManager.stop(),
     ]);
     if (server) {
         server.close(async () => {

@@ -12,7 +12,9 @@ router.use(requireAuth);
 router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
 function sendError(res: Response, error: unknown) {
-    if (error instanceof AdInsertionPersistenceError) return res.status(error.statusCode).json({ error: error.message });
+    if (error instanceof AdInsertionPersistenceError) {
+        return res.status(error.statusCode).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
     console.error('广告植入规划失败');
     return res.status(500).json({ error: '广告植入规划失败' });
 }
@@ -23,6 +25,8 @@ router.post('/ad-insertion', async (req: Request, res: Response) => {
             candidateId: req.body?.candidateId,
             assetSetId: req.body?.assetSetId,
             adAssetSetId: req.body?.adAssetSetId,
+            brandAssetId: req.body?.brandAssetId,
+            planKind: req.body?.planKind,
             idempotencyKey: req.get('Idempotency-Key'),
             targetDirectory: req.body?.targetDirectory,
             maxDepth: req.body?.maxDepth,

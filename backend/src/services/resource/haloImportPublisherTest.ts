@@ -5,6 +5,7 @@ import { createServer, type RequestListener } from 'node:http';
 import test from 'node:test';
 import type { HaloPublishPayload } from './haloPublishOutbox.js';
 import { createHaloImportPublisher } from './haloImportPublisher.js';
+import { publishedCoverUrl } from './haloPublishOutbox.js';
 import { configuredHaloPublisher } from './haloPublishWorker.js';
 
 const payload: HaloPublishPayload = {
@@ -21,6 +22,19 @@ const payload: HaloPublishPayload = {
 const name = `resource-import-external-${createHash('sha256').update(payload.externalKey).digest('hex')}`;
 const key = 'fixture:revision:1';
 const readToken = () => 'local-fixture-only';
+
+test('relative resource covers resolve against the public media origin', () => {
+    const cover = `/thumbnails/resource_${'a'.repeat(24)}.webp`;
+    assert.equal(publishedCoverUrl(cover, { CORS_ORIGIN: 'http://127.0.0.1:47832/' } as NodeJS.ProcessEnv),
+        `http://127.0.0.1:47832${cover}`);
+    assert.equal(publishedCoverUrl(cover, { CORS_ORIGIN: 'https://cloud.example.com,https://other.example.com' } as NodeJS.ProcessEnv),
+        `https://cloud.example.com${cover}`);
+    assert.equal(publishedCoverUrl(cover, { PUBLIC_MEDIA_BASE_URL: 'https://media.example.com/base' } as NodeJS.ProcessEnv),
+        `https://media.example.com${cover}`);
+    assert.equal(publishedCoverUrl(cover, {} as NodeJS.ProcessEnv), null);
+    assert.equal(publishedCoverUrl('https://cdn.example.com/a.webp', {} as NodeJS.ProcessEnv), 'https://cdn.example.com/a.webp');
+    assert.equal(publishedCoverUrl('/thumbnails/other.webp', { CORS_ORIGIN: 'https://cloud.example.com' } as NodeJS.ProcessEnv), null);
+});
 
 test('automatic Halo delivery requires explicit configuration and refuses simulated shares', async () => {
     assert.equal(configuredHaloPublisher({}), null);
@@ -70,7 +84,9 @@ test('Halo import maps only the plugin DTO and reuses the same body and key on r
     assert.equal(calls.length, 2);
     assert.equal(calls[0], calls[1]);
     assert.deepEqual(JSON.parse(calls[0]), {
-        externalKey: payload.externalKey, title: '测试', description: 'Fixture', cover: payload.resource.coverUrl,
+        externalKey: payload.externalKey, title: '测试', description: 'Fixture',
+        resourceType: payload.resource.resourceType, category: payload.resource.category, tags: payload.resource.tags,
+        cover: payload.resource.coverUrl,
         accessPolicy: 'LOGIN_REQUIRED', enabled: true,
         sources: [
             { name: '百度网盘', type: 'BAIDU', url: payload.sources[0].shareUrl, extractionCode: '1234' },
@@ -189,4 +205,115 @@ test('Halo import timeout also covers a stalled response body', async () => {
         const publisher = createHaloImportPublisher({ origin, allowLoopbackHttp: true, readToken, timeoutMs: 100 });
         await assert.rejects(publisher.publish(payload, key), { code: 'HALO_TIMEOUT', retryable: true });
     });
+});
+
+const articleName = `resource-article-${createHash('sha256').update(payload.externalKey).digest('hex')}`;
+const resourceName = `resource-import-external-${createHash('sha256').update(payload.externalKey).digest('hex')}`;
+const articleMarker = `<resource-download resource="${resourceName}"></resource-download>`;
+
+test('Halo automatic articles create a draft with the download marker, import with postName, then publish once', async () => {
+    const requests: string[] = [];
+    let created = false;
+    let published = false;
+    await withServer(async (request, response) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const body = Buffer.concat(chunks).toString('utf8');
+        requests.push(`${request.method} ${request.url}`);
+        assert.equal(request.headers.authorization, 'Bearer platform-fixture');
+        if (request.method === 'GET' && request.url === `/apis/content.halo.run/v1alpha1/posts/${articleName}`) {
+            if (!created) return response.writeHead(404).end();
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ metadata: { name: articleName, labels: published ? { 'content.halo.run/published': 'true' } : {} } }));
+            return;
+        }
+        if (request.method === 'POST' && request.url === '/apis/api.console.halo.run/v1alpha1/posts') {
+            const requestBody = JSON.parse(body);
+            assert.equal(requestBody.post.metadata.name, articleName);
+            assert.equal(requestBody.content.rawType, 'HTML');
+            assert.ok(requestBody.content.content.includes(articleMarker));
+            created = true;
+            response.writeHead(201, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ metadata: { name: articleName } }));
+            return;
+        }
+        if (request.method === 'POST' && request.url === '/apis/api.resource.halo.run/v1alpha1/resources/import') {
+            const requestBody = JSON.parse(body);
+            assert.equal(requestBody.postName, articleName);
+            response.writeHead(201, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ name: resourceName, syncResult: 'CREATED', idempotent: false }));
+            return;
+        }
+        if (request.method === 'PUT' && request.url === `/apis/api.console.halo.run/v1alpha1/posts/${articleName}/publish`) {
+            assert.equal(published, false);
+            published = true;
+            response.writeHead(200).end();
+            return;
+        }
+        response.writeHead(500).end();
+    }, async origin => {
+        const publisher = createHaloImportPublisher({
+            origin, allowLoopbackHttp: true, autoArticle: true, readToken, readPlatformToken: () => 'platform-fixture',
+        });
+        assert.deepEqual(await publisher.publish(payload, key), { resourceName, articleName });
+        assert.deepEqual(await publisher.publish(payload, key), { resourceName, articleName });
+    });
+    assert.deepEqual(requests, [
+        `GET /apis/content.halo.run/v1alpha1/posts/${articleName}`,
+        'POST /apis/api.console.halo.run/v1alpha1/posts',
+        'POST /apis/api.resource.halo.run/v1alpha1/resources/import',
+        `PUT /apis/api.console.halo.run/v1alpha1/posts/${articleName}/publish`,
+        `GET /apis/content.halo.run/v1alpha1/posts/${articleName}`,
+        'POST /apis/api.resource.halo.run/v1alpha1/resources/import',
+    ]);
+});
+
+test('Halo automatic articles reuse existing published or draft posts without overwriting their content', async () => {
+    for (const published of [true, false]) {
+        const requests: string[] = [];
+        await withServer(async (request, response) => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const body = Buffer.concat(chunks).toString('utf8');
+            requests.push(`${request.method} ${request.url}`);
+            if (request.method === 'GET') {
+                response.writeHead(200, { 'Content-Type': 'application/json' });
+                response.end(JSON.stringify({ metadata: { name: articleName, labels: published ? { 'content.halo.run/published': 'true' } : {} } }));
+                return;
+            }
+            if (request.method === 'POST' && request.url === '/apis/api.resource.halo.run/v1alpha1/resources/import') {
+                assert.equal(JSON.parse(body).postName, articleName);
+                response.writeHead(200, { 'Content-Type': 'application/json' });
+                response.end(JSON.stringify({ name: resourceName, syncResult: 'UPDATED', idempotent: true }));
+                return;
+            }
+            if (request.method === 'PUT' && (request.url ?? '').endsWith('/publish')) {
+                assert.equal(published, false);
+                response.writeHead(200).end();
+                return;
+            }
+            response.writeHead(500).end();
+        }, async origin => {
+            const publisher = createHaloImportPublisher({
+                origin, allowLoopbackHttp: true, autoArticle: true, readToken, readPlatformToken: () => 'platform-fixture',
+            });
+            assert.deepEqual(await publisher.publish(payload, key), { resourceName, articleName });
+        });
+        assert.deepEqual(requests, published ? [
+            `GET /apis/content.halo.run/v1alpha1/posts/${articleName}`,
+            'POST /apis/api.resource.halo.run/v1alpha1/resources/import',
+        ] : [
+            `GET /apis/content.halo.run/v1alpha1/posts/${articleName}`,
+            'POST /apis/api.resource.halo.run/v1alpha1/resources/import',
+            `PUT /apis/api.console.halo.run/v1alpha1/posts/${articleName}/publish`,
+        ]);
+    }
+});
+
+test('Halo configuration accepts the Docker host gateway over local HTTP only when explicitly allowed', () => {
+    assert.doesNotThrow(() => createHaloImportPublisher({ origin: 'http://host.docker.internal:8090', allowLoopbackHttp: true, readToken }));
+    assert.throws(() => createHaloImportPublisher({ origin: 'http://host.docker.internal:8090', readToken }), { code: 'HALO_INVALID_CONFIGURATION' });
+    assert.throws(() => createHaloImportPublisher({
+        origin: 'http://host.docker.internal:8090', allowLoopbackHttp: true, autoArticle: true, readToken,
+    }), { code: 'HALO_INVALID_CONFIGURATION' });
 });

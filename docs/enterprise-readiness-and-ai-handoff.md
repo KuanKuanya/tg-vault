@@ -8,7 +8,9 @@
 
 具体到数据库字段、TypeScript 接口、状态转换、API 和可独立交付任务的规格见 [multi-pan-distribution-implementation-spec.md](multi-pan-distribution-implementation-spec.md)。
 
-自动化业务目标见 [AI 自动运营与例外处理设计](ai-operations-design.md)，数据库、接口、状态、页面和分阶段验收约定见 [自动运营实现蓝图](automation-implementation-blueprint.md)；开源项目行为参考和已核实的 MoviePilot 重点流程见 [自动化参考评审](automation-reference-review.md)。当前仍以人工审核为主；目标是由策略处理确定事项、人工处理未决例外。影子评估和自动分流仍未开发；设计稿不代表已开启模型调用、真实转存或正式投递。
+总体方案、领域模型与 M0～M7 阶段顺序见 [自动化资源运营平台总方案](automated-resource-operations-platform-plan.md)；自动化业务目标见 [AI 自动运营与例外处理设计](ai-operations-design.md)，A1 数据库、接口、状态、页面和验收约定见 [自动运营实现蓝图](automation-implementation-blueprint.md)；开源项目行为参考和已核实的 MoviePilot 重点流程见 [自动化参考评审](automation-reference-review.md)。当前仍以人工审核为主；目标是由策略处理确定事项、人工处理未决例外。影子评估和自动分流仍未开发；设计稿不代表已开启模型调用、真实转存或正式投递。
+
+> **2026-12-16 说明**：本文作为企业级非功能要求、生产阻断项与交接约束；阶段顺序、领域模型和接口协议若与总方案或五份实施契约（MIG/ING/PAN/HAL/OPS）不一致，以后者为准。
 
 ## 2. 当前状态
 
@@ -262,19 +264,25 @@ durationMs
 
 ## 10. AI 开发交接顺序
 
-下列步骤记录分发基础设施交付顺序，已完成部分按第 2 节核对，不重复搭建。自动运营从 [A0/A1](ai-operations-design.md#8-开发顺序与放行标准) 开始，真实账号验证与 Halo 契约改动分开验收，不要一开始同时修改 Provider、Halo 插件和数据库。
+下列步骤记录分发基础设施交付顺序，已完成部分按第 2 节核对，不重复搭建。总体阶段与实施顺序以 [自动化资源运营平台总方案](automated-resource-operations-platform-plan.md) 的 M0～M7 为准；自动运营 A1 是 M0 的收尾项，A1 契约与门禁仍见 [自动运营实现蓝图](automation-implementation-blueprint.md)。真实账号验证与 Halo 契约改动分开验收，不要一开始同时修改 Provider、Halo 插件和数据库。以下六步保留为早期背景；具体交付与验收编号按五份实施契约执行，如与契约冲突以总方案和契约为准。
 
 ### 第一步：阅读和盘点
 
 必须先阅读：
 
-- `docs/resource-platform-architecture.md`
-- `docs/resource-collector-plan.md`
+- `docs/automated-resource-operations-platform-plan.md`
+- `docs/resource-m1-migration-contract.md`、`docs/resource-m1-ingest-contract.md`、`docs/resource-m2-distribution-contract.md`、`docs/resource-m2-halo-contract.md`、`docs/resource-operations-console-contract.md`（五份实施契约）
 - `docs/halo-integration-plan.md`
 - `docs/ai-operations-design.md`
+- `docs/automation-implementation-blueprint.md`
 - `docs/multi-pan-distribution-technical-plan.md`
 - `docs/deployment-and-migration-plan.md`
 - 本文
+
+历史参考（已归档，不再作为实现依据）：
+
+- `docs/archive/resource-platform-architecture.md`
+- `docs/archive/resource-collector-plan.md`
 
 然后检查现有数据库 schema、迁移状态、任务租约、存储 provider、资源候选路由和发布队列实现。先输出实际代码与文档的差异清单。
 

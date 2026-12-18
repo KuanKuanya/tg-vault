@@ -1,9 +1,6 @@
 import { Router, Request, Response } from 'express';
-import checkDiskSpaceModule from 'check-disk-space';
 import { pool, query } from '../db/index.js';
 import { requireAuth } from './auth.js';
-import os from 'os';
-import path from 'path';
 import fs from 'fs';
 import axios from 'axios';
 import crypto from 'crypto';
@@ -48,7 +45,7 @@ import {
 } from '../services/telegramBotConfig.js';
 import { withTelegramBotLifecycle, retryTelegramBot } from '../services/telegramBot.js';
 import { maintenanceImpact } from '../utils/maintenanceActions.js';
-import { buildStorageCapabilities, buildStorageScopeForTarget, buildStorageStatsPayload } from '../utils/storageProductContract.js';
+import { buildStorageCapabilities } from '../utils/storageProductContract.js';
 import { buildAdvancedSettings, normalizeAdvancedSettingsPatch } from '../utils/advancedSettings.js';
 import { assertFileConcurrencyCapacity, FileConcurrencyLimitError, getFileConcurrencyCapacity, loadFileDownloadConcurrencySetting, setFileDownloadConcurrency } from '../services/telegramFileConcurrency.js';
 import { startPeriodicCleanup, stopPeriodicCleanup } from '../services/orphanCleanup.js';
@@ -57,9 +54,8 @@ import {
     DEFAULT_TELEGRAM_DOWNLOAD_HISTORY_POLICY,
     TELEGRAM_DOWNLOAD_HISTORY_POLICY_SETTING,
 } from '../services/telegramDownloadHistoryPolicy.js';
-
-// ESM compatibility
-const checkDiskSpace = (checkDiskSpaceModule as any).default || checkDiskSpaceModule;
+import { getStoragePressure } from '../services/resource/storageGovernanceService.js';
+import { buildStorageStatsPayloadFromSample, DEFAULT_VOLUME_KEY, sampleStorageVolume } from '../services/resource/storageVolumeSampler.js';
 
 const router = Router();
 
@@ -69,8 +65,6 @@ router.get('/local-location', requireAuth, async (_req: Request, res: Response) 
     noStore(res);
     res.json(await localStorageLocation());
 });
-
-const UPLOAD_DIR = process.env.UPLOAD_DIR || './data/uploads';
 
 const telegramPinChangeLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -165,19 +159,17 @@ function sendOAuthFlowError(res: Response, error: unknown): void {
 }
 
 // 获取存储统计：服务器临时空间、当前账户索引量和远端 quota 分开表达。
+// 卷占用与治理压力复用同一个采样器结果（写入 resource_storage_volumes），不在路由里各算各的。
 router.get('/stats', requireAuth, async (_req: Request, res: Response) => {
     try {
         const { storageManager } = await import('../services/storage.js');
         const target = storageManager.getActiveTarget();
         const provider = target.provider;
         const activeAccountId = target.accountId;
-        const scope = buildStorageScopeForTarget({ providerName: provider.name, accountId: activeAccountId });
-        const diskPath = os.platform() === 'win32' ? 'C:' : path.resolve(UPLOAD_DIR);
-        const diskSpace = await checkDiskSpace(diskPath);
-        const result = await query(`
-            SELECT COUNT(*) as file_count, COALESCE(SUM(size), 0) as total_size
-            FROM files WHERE ${scope.clause} AND name <> '.folder'
-        `, scope.params);
+        const sample = await sampleStorageVolume({ target, db: pool, volumeKey: DEFAULT_VOLUME_KEY });
+        // 采样失败时保持既有语义：磁盘与索引读不到就整体失败，不返回填 0 的假数据。
+        if (sample.failures.disk) throw new Error(sample.failures.disk);
+        if (sample.failures.indexed) throw new Error(sample.failures.indexed);
         const account = activeAccountId
             ? (await query(`SELECT last_probe_status, last_probed_at FROM storage_accounts WHERE id = $1`, [activeAccountId])).rows[0]
             : null;
@@ -186,40 +178,31 @@ router.get('/stats', requireAuth, async (_req: Request, res: Response) => {
                             WHERE storage_account_id = $1 AND cooldown_until > NOW()
                             ORDER BY cooldown_until DESC LIMIT 1`, [activeAccountId])).rows[0]
             : null;
-        let remoteQuota: { totalBytes: number; usedBytes: number } | null = null;
-        if (provider.getQuota) {
-            try { remoteQuota = await provider.getQuota(); }
-            catch (error) { console.warn('获取远端存储配额失败:', (error as Error).message); }
-        }
-        const payload = buildStorageStatsPayload({
-            disk: { totalBytes: diskSpace.size, freeBytes: diskSpace.free },
-            indexed: {
-                usedBytes: Number(result.rows[0]?.total_size || 0),
-                fileCount: Number(result.rows[0]?.file_count || 0),
-            },
-            remoteQuota,
-            health: {
-                probeStatus: account?.last_probe_status || (provider.name === 'local' ? 'available' : null),
-                lastProbedAt: account?.last_probed_at ? new Date(account.last_probed_at).toISOString() : null,
-                cooldownUntil: cooldown?.cooldown_until ? new Date(cooldown.cooldown_until).toISOString() : null,
-                cooldownReason: cooldown?.reason || null,
-            },
+        if (sample.failures.quota) console.warn('获取远端存储配额失败:', sample.failures.quota);
+        const stats = buildStorageStatsPayloadFromSample(sample, {
+            probeStatus: account?.last_probe_status || (provider.name === 'local' ? 'available' : null),
+            lastProbedAt: account?.last_probed_at ? new Date(account.last_probed_at).toISOString() : null,
+            cooldownUntil: cooldown?.cooldown_until ? new Date(cooldown.cooldown_until).toISOString() : null,
+            cooldownReason: cooldown?.reason || null,
         });
+        const governance = await getStoragePressure(sample.volumeKey, pool);
         res.json({
-            ...payload,
+            ...stats,
             provider: provider.name,
             accountId: activeAccountId,
             capabilities: buildStorageCapabilities(provider.name),
-            // Transitional aliases for already-deployed clients. Indexed usage has no fake percentage.
-            server: {
-                total: formatBytes(payload.temporary.totalBytes), totalBytes: payload.temporary.totalBytes,
-                used: formatBytes(payload.temporary.usedBytes), usedBytes: payload.temporary.usedBytes,
-                free: formatBytes(payload.temporary.freeBytes), freeBytes: payload.temporary.freeBytes,
-                usedPercent: payload.temporary.usedPercent,
-            },
-            tgvault: {
-                used: formatBytes(payload.indexed.usedBytes), usedBytes: payload.indexed.usedBytes,
-                fileCount: payload.indexed.fileCount,
+            // 治理读模型：高水位与写入闸门。
+            governance: {
+                usageRatio: governance.usageRatio,
+                highWatermarkRatio: governance.highWatermarkRatio,
+                safeWatermarkRatio: governance.safeWatermarkRatio,
+                highWatermark: governance.highWatermark,
+                writePaused: governance.writePaused,
+                pausedReason: governance.pausedReason,
+                reservedBytes: governance.reservedBytes,
+                freeAfterReservation: governance.freeAfterReservation,
+                dataStatus: governance.dataStatus,
+                observedAt: governance.observedAt,
             },
         });
     } catch (error) {

@@ -3,6 +3,8 @@ import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../../db/transaction.js';
 import { PanError } from '../pan/panErrors.js';
 import { DistributionPlanError } from './distributionPlanService.js';
+import { buildShareKey, classifyShareCheckOutcome, recordShareHealthCheck } from './shareHealthService.js';
+import { recordIncident, createActionReceipt } from './operationIncidentService.js';
 import { updatePlanState, type DistributionProvider } from './distributionWorker.js';
 
 export interface DistributionAccount {
@@ -71,6 +73,51 @@ async function inspectShare(account: DistributionAccount, target: ShareTarget) {
     }
 }
 
+/**
+ * 把检查结论写进分享健康台账（分享健康的唯一权威）。
+ *
+ * 边界：
+ * - 在分发状态事务提交之后写，避免在事务里嵌套写旁路账本；
+ * - 台账是旁路账本：写失败只记日志，不得把整个检查判为失败；
+ * - 只写结构化事实（状态、目标 ID、候选 ID、错误码），绝不写分享链接或提取码。
+ */
+async function recordShareHealthOutcome(
+    database: Pool,
+    account: DistributionAccount,
+    target: ShareTarget,
+    result: { state: string; error: string | null },
+) {
+    // 检查异常按「结果未知」处理：没有证据不是坏证据，不得判成终态失效。
+    const outcome = classifyShareCheckOutcome({ state: result.state, errorCode: result.error });
+    try {
+        await recordShareHealthCheck({
+            shareKey: buildShareKey({
+                scope: 'DISTRIBUTION',
+                provider: account.provider.name,
+                targetId: target.id,
+            }),
+            shareScope: 'DISTRIBUTION',
+            provider: account.provider.name,
+            accountId: account.id,
+            targetId: target.id,
+            candidateId: target.candidate_id,
+            result: outcome.result,
+            retryable: outcome.retryable,
+            failureClass: outcome.failureClass,
+            errorCode: outcome.errorCode,
+            detail: {
+                state: result.state,
+                target_id: target.id,
+                candidate_id: target.candidate_id,
+                reason: result.error ?? undefined,
+            },
+            actor: 'service:distribution-health',
+        }, database);
+    } catch (error) {
+        console.error('分享健康台账写入失败:', target.id, error instanceof Error ? error.message : String(error));
+    }
+}
+
 export async function checkDistributionShare(database: Pool, account: DistributionAccount, targetId: string) {
     const token = randomUUID();
     const target = await transaction(database, async client => {
@@ -81,7 +128,7 @@ export async function checkDistributionShare(database: Pool, account: Distributi
         return row;
     });
     const result = await inspectShare(account, target);
-    return transaction(database, async client => {
+    const checked = await transaction(database, async client => {
         const current = await lockTarget(client, targetId, account);
         if (current.state !== 'READY' || current.link_id !== target.link_id || current.check_token !== token || !current.busy) throw conflict();
         await client.query(`UPDATE resource_share_links SET state = $2, last_checked_at = clock_timestamp(),
@@ -98,6 +145,60 @@ export async function checkDistributionShare(database: Pool, account: Distributi
         if (result.state !== current.share_state) await recordChange(client, current, 'share_health', result.state);
         return { targetId, state: result.state, errorCode: result.error };
     });
+    // 健康台账是分享健康的唯一权威：状态事务提交后再写，不在事务里嵌套写。
+    await recordShareHealthOutcome(database, account, target, result);
+    // 异常中心统一接线：远端明确答复失效（终态）才登记运维事件；
+    // 检查异常属于「结果未知」，不得登记成失效事件。
+    if (result.state === 'EXPIRED' || result.state === 'REVOKED') {
+        await recordShareInvalidIncident(database, account, target, result);
+    }
+    return checked;
+}
+
+/**
+ * 分享失效 → 运维事件（异常中心统一接线）。
+ *
+ * - `stage='SHARE_HEALTH'` 是恢复核验支持的环节：成员按 `share` 登记，
+ *   `scopeRef` 为分享内部键，恢复核验据此回读健康台账；
+ * - 只有远端**明确答复**失效才登记：检查异常属于结果未知，不得当成失效；
+ * - 事件写入失败不得影响检查结论本身。
+ */
+async function recordShareInvalidIncident(
+    database: Pool,
+    account: DistributionAccount,
+    target: ShareTarget,
+    result: { state: string; error: string | null },
+): Promise<void> {
+    try {
+        const shareKey = buildShareKey({
+            scope: 'DISTRIBUTION',
+            provider: account.provider.name,
+            targetId: target.id,
+        });
+        await recordIncident({
+            stage: 'SHARE_HEALTH',
+            category: 'SHARE_INVALID',
+            title: '分享已失效，需要重建',
+            reasonCode: result.error ?? 'SHARE_INVALID',
+            reasonDetail: `分享状态 ${result.state}`,
+            severity: 'warn',
+            scopeRef: shareKey,
+            members: [{
+                scopeType: 'share',
+                scopeId: target.id,
+                scopeRef: shareKey,
+                impactKind: 'unavailable',
+                detail: {
+                    state: result.state,
+                    provider: account.provider.name,
+                    candidateId: target.candidate_id,
+                    errorCode: result.error ?? null,
+                },
+            }],
+        }, database);
+    } catch (error) {
+        console.error('分享失效事件登记失败:', target.id, error instanceof Error ? error.message : String(error));
+    }
 }
 
 export async function queueShareRepair(database: Pool, account: DistributionAccount, targetId: string, automatic = false) {
@@ -115,6 +216,18 @@ export async function queueShareRepair(database: Pool, account: DistributionAcco
             next_attempt_at = now(), updated_at = now() WHERE id = $1`, [targetId]);
         await updatePlanState(client, target.plan_id);
         await recordChange(client, target, automatic ? 'share_auto_repair' : 'share_repair', 'CREATING_SHARE');
-        return { targetId, state: 'CREATING_SHARE' };
+        // 操作收据：重建分享是外部写入，重复点击必须复用同一张收据（工作台契约 §7.2）。
+        // 收据键与目标绑定：同一目标的同一份修复只登记一次，后续可在工作台凭键回查进度。
+        const receipt = await createActionReceipt({
+            receiptKey: `repair-share:${targetId}`,
+            actionCode: 'REPAIR_SHARE',
+            actor: automatic ? 'system' : 'web:operator',
+            scopeType: 'share',
+            scopeId: targetId,
+            idempotencyKey: `repair-share:${targetId}`,
+            requestSummary: { provider: account.provider, shareState: target.share_state },
+            affectedCount: 1,
+        }, client);
+        return { targetId, state: 'CREATING_SHARE', receiptKey: receipt.receipt.receiptKey, receiptCreated: receipt.created };
     });
 }

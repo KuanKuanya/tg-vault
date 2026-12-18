@@ -113,6 +113,8 @@
     "tasks": "Tasks",
     "subscriptions": "Subscription center",
     "resourceCandidates": "Resource review",
+    "resourceOperations": "Operations desk",
+    "resourceAutomation": "Collection rule monitor",
     "collapse": "Collapse sidebar",
     "expand": "Expand sidebar",
     "closeNavigation": "Close navigation menu",
@@ -359,6 +361,7 @@
       "security": "Security",
       "telegram": "Telegram",
       "storage": "Storage",
+      "halo": "Halo Sync",
       "maintenance": "Maintenance"
     },
     "general": {

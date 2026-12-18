@@ -34,7 +34,10 @@ export async function dumpSchema(pool: pg.Pool, url: URL): Promise<string> {
         PGPASSWORD: decodeURIComponent(url.password), PGDATABASE: url.pathname.slice(1), PGSSLMODE: url.searchParams.get('sslmode') || 'prefer' } });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`pg_dump failed: ${result.stderr}`);
-    const lines = result.stdout.split('\n').filter(line => !line.startsWith('--') && !line.startsWith('\\')
+    // Windows 上 pg_dump 输出 CRLF：先归一化成 LF，否则 `CREATE SCHEMA public;` 之类的整行过滤会失效，
+    // 生成的快照也无法在空库上重放（schema "public" already exists）。
+    const lines = result.stdout.replace(/\r\n/g, '\n').split('\n')
+        .filter(line => !line.startsWith('--') && !line.startsWith('\\')
         && !line.startsWith('SET ') && line !== 'SELECT pg_catalog.set_config(\'search_path\', \'\', false);'
         && line !== 'CREATE SCHEMA public;');
     const sql = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();

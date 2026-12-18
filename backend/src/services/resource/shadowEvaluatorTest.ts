@@ -95,3 +95,33 @@ test('policy validation rejects unknown fields and malformed scope or evidence',
         ...badEvidence.rightsEvidence!, unexpected: 'secret',
     } }), { code: 'INVALID_INPUT' });
 });
+
+test('多站点：策略站点与请求站点不一致时判为 OUT_OF_SCOPE', () => {
+    const multiSite = policy({ scope: { ...policy().scope, siteKey: 'site-a' } });
+    assert.deepEqual(buildSnapshot(multiSite, now, { ...input(), siteKey: 'site-b' }),
+        { analyzed: false, reason: 'OUT_OF_SCOPE' });
+    const blocked = evaluateShadow(multiSite, now, buildSnapshot(multiSite, now, { ...input(), siteKey: 'site-b' }), 'site-b');
+    assert.deepEqual(blocked.actionResults.analyzeLocal, { decision: 'deny', reasons: ['OUT_OF_SCOPE'] });
+    assert.equal(blocked.summary, 'blocked');
+    assert.equal(canAnalyzeLocal(multiSite, now, '课程', 'site-b'), false);
+});
+
+test('多站点：策略站点与请求站点一致时正常放行', () => {
+    const multiSite = policy({ scope: { ...policy().scope, siteKey: 'site-a' } });
+    const snapshot = buildSnapshot(multiSite, now, { ...input(), siteKey: 'site-a' });
+    assert.equal(snapshot.analyzed, true);
+    const result = evaluateShadow(multiSite, now, snapshot, 'site-a');
+    assert.equal(result.summary, 'eligible_for_next_gate');
+    assert.equal(result.actionResults.analyzeLocal.decision, 'allow');
+    assert.equal(result.actionResults.copy.decision, 'allow');
+    assert.equal(canAnalyzeLocal(multiSite, now, '课程', 'site-a'), true);
+});
+
+test('策略校验接受合法站点键并拒绝非法站点键', () => {
+    const scoped = policy({ scope: { ...policy().scope, siteKey: 'site-a' } });
+    assert.deepEqual(validatePolicy(scoped), scoped);
+    assert.throws(() => validatePolicy(policy({ scope: { ...policy().scope, siteKey: '' } })), { code: 'INVALID_INPUT' });
+    assert.throws(() => validatePolicy(policy({ scope: { ...policy().scope, siteKey: 'Site-A' } })), { code: 'INVALID_INPUT' });
+    assert.throws(() => validatePolicy(policy({ scope: { ...policy().scope, siteKey: 'site a' } })), { code: 'INVALID_INPUT' });
+    assert.throws(() => validatePolicy(policy({ scope: { ...policy().scope, siteKey: 'site:a' } })), { code: 'INVALID_INPUT' });
+});

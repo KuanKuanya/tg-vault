@@ -4,7 +4,9 @@
 
 实现级数据库、接口、状态机、Provider 类型和任务拆分见 [multi-pan-distribution-implementation-spec.md](multi-pan-distribution-implementation-spec.md)。
 
-自动审核、资源主档与例外处理按 [AI 自动运营设计](ai-operations-design.md) 分阶段落地。本文中的人工确认步骤是现行路径或验收操作，不要求未来每条资源都由人点击。自动化门槛未通过验收前，不能移除现行审核要求。
+自动审核、资源主档、发行版本与例外处理按 [自动化资源运营平台总方案](automated-resource-operations-platform-plan.md) 的 M0～M7 分阶段落地（[AI 自动运营设计](ai-operations-design.md) 作为 A1/放行门禁背景参考）。本文中的人工确认步骤是现行路径或验收操作，不要求未来每条资源都由人点击。自动化门槛未通过验收前，不能移除现行审核要求。
+
+> **2026-12-16 说明**：本文继续作为分发领域模型、Provider 接口、状态机、校验与分享对账的详细依据；但 §11 的 `externalKey + candidateVersion` 发布示例、§14 的阶段顺序和 §17 的第一批任务清单已被后续方案更新。涉及 Halo 发布/撤回请看 [总方案 §11](automated-resource-operations-platform-plan.md) 与 [M2 发布契约](resource-m2-halo-contract.md)，涉及执行授权/旧任务接管请看 [M2 网盘契约](resource-m2-distribution-contract.md)，实施顺序以总方案 §15 的 M0～M7 及实施契约为准；旧段落只作历史背景。
 
 ## 1. 文档目的
 
@@ -494,6 +496,8 @@ FAILED_FINAL
 
 ## 11. Halo 发布契约
 
+> 历史草案提示：本节按旧候选版本发布模型编写，现已被总方案 §11 与 [M2 发布契约](resource-m2-halo-contract.md) 取代；存量外部键、主档绑定、单调 `publishRevision`、字段锁与手动下架保护按新契约执行。
+
 `tg-vault` 只有在目标分享满足发布策略且审核有效时才能向 Halo 发布。现行审核由人工完成；目标流程由策略引擎核验证据并自动决策，不能确定时才交由人工。下列字段是拟议契约，不能视为现有插件已支持版本拒收、手工锁和下架。
 
 第一期兼容 Halo 现有 `DownloadSource` 字段，同时在 `metadata` 或扩展字段保存内部关联信息：
@@ -709,8 +713,9 @@ OpenList 可作为独立的多网盘访问层进行技术验证。它采用 AGPL
 
 ### 13.7 参考资料
 
-- `tg-vault` 总体架构：[resource-platform-architecture.md](resource-platform-architecture.md)
-- `tg-vault` 采集域计划：[resource-collector-plan.md](resource-collector-plan.md)
+- 自动化资源运营平台总方案：[automated-resource-operations-platform-plan.md](automated-resource-operations-platform-plan.md)
+- `tg-vault` 早期总体架构（已归档，历史参考）：[archive/resource-platform-architecture.md](archive/resource-platform-architecture.md)
+- `tg-vault` 采集域初版计划（已归档，历史参考）：[archive/resource-collector-plan.md](archive/resource-collector-plan.md)
 - `tg-vault` Halo 集成计划：[halo-integration-plan.md](halo-integration-plan.md)
 - 本地 SyncPan 行为和 provider 参考：[syncpan-replica-analysis/README.md](../../syncpan-replica-analysis/README.md)
 - SyncPan 广告清理和目录级植入契约：[domain_f.rs](../../syncpan-replica-analysis/replica/syncpan-replica/crates/syncpan-app/src/commands/domain_f.rs) 和 [ipc_contracts.json](../../syncpan-replica-analysis/replica/syncpan-replica/specs/ipc_contracts.json)
@@ -724,6 +729,8 @@ OpenList 可作为独立的多网盘访问层进行技术验证。它采用 AGPL
 外部项目的许可证和版本应在真正引入或复制代码时重新核对，不能只依据本文记录。
 
 ## 14. 实现计划
+
+> 历史计划提示：本阶段顺序早于总方案 M0～M7，仅作背景；当前实施顺序与门禁以 [总方案 §15](automated-resource-operations-platform-plan.md) 和五份实施契约为准。
 
 ### 阶段 0：契约和真实账号验证
 
@@ -908,6 +915,8 @@ provider 只处理协议。`distributionService` 负责业务状态和幂等，`
 - 原始版本、清洗版本和植入版本可以独立查看和回滚。
 
 ## 17. 第一批开发任务清单
+
+> 历史任务清单提示：以下任务为早期拆分，现以总方案 §15 与实施契约的验收编号（MIG/ING/PAN/HAL/OPS）为准。
 
 1. 固定 provider 接口和能力矩阵。
 2. 增加分发计划、目标、副本、分享的数据库迁移。

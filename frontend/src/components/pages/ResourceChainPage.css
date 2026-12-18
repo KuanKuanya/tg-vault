@@ -1,0 +1,77 @@
+/* 资源主链路工作台：链路步骤条、场景标签页与结果卡片。 */
+.resource-chain-page { display: grid; gap: 16px; max-width: 1500px; margin-inline: auto; }
+.resource-chain-page > * { min-width: 0; }
+.resource-chain-page .op-page-heading { margin-bottom: 0; }
+.resource-chain-page .op-page-heading .op-field { min-width: 220px; }
+
+/* 链路步骤条：八个环节横向排开，箭头由 CSS 绘制。 */
+.resource-chain-steps { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
+.resource-chain-step { position: relative; display: grid; gap: 6px; align-content: start; padding: 12px; }
+.resource-chain-step::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    right: -8px;
+    width: 6px;
+    height: 6px;
+    border-top: 1px solid hsl(var(--border));
+    border-right: 1px solid hsl(var(--border));
+    transform: translateY(-50%) rotate(45deg);
+}
+.resource-chain-step:last-child::after { display: none; }
+.resource-chain-step-label { color: hsl(var(--muted-foreground)); font-size: var(--tv-text-meta); line-height: 1.4; }
+.resource-chain-step-count { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.resource-chain-step .op-badge { justify-self: start; }
+
+/* 场景标签页 */
+.resource-chain-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.resource-chain-tabs button {
+    padding: 7px 14px;
+    border: 1px solid hsl(var(--border));
+    border-radius: 999px;
+    background: hsl(var(--card));
+    color: hsl(var(--muted-foreground));
+    font: inherit;
+    font-size: var(--tv-text-meta);
+    font-weight: 600;
+    cursor: pointer;
+}
+.resource-chain-tabs button:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / .4); }
+.resource-chain-tabs button.is-active { color: hsl(var(--primary)); border-color: hsl(var(--primary) / .45); background: hsl(var(--primary) / .08); }
+
+/* 场景内容 */
+.resource-chain-panel { display: grid; gap: 14px; }
+.resource-chain-panel h3 { margin: 0; font-size: 14px; line-height: 1.4; }
+.resource-chain-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.resource-chain-form textarea.op-input { resize: vertical; }
+.resource-chain-files { display: grid; gap: 10px; padding: 12px; border: 1px solid hsl(var(--border)); border-radius: 10px; }
+
+/* 结果卡片 */
+.resource-chain-result { display: grid; gap: 10px; padding: 12px; border: 1px solid hsl(var(--border)); border-radius: 10px; }
+.resource-chain-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 0; }
+.resource-chain-facts > div { display: grid; gap: 3px; min-width: 0; }
+.resource-chain-facts dt { color: hsl(var(--muted-foreground)); font-size: var(--tv-text-meta); line-height: 1.4; }
+.resource-chain-facts dd { margin: 0; font-size: var(--tv-text-body); font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+
+/* 失败项与异常触发入口 */
+.resource-chain-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: start;
+    padding: 12px;
+    border: 1px solid hsl(var(--border));
+    border-radius: 10px;
+}
+.resource-chain-item > div { display: grid; gap: 3px; min-width: 0; }
+.resource-chain-item strong { font-size: var(--tv-text-body); overflow-wrap: anywhere; }
+
+@media (max-width: 1200px) {
+    .resource-chain-steps { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .resource-chain-step:nth-child(4n)::after { display: none; }
+}
+@media (max-width: 760px) {
+    .resource-chain-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .resource-chain-step:nth-child(2n)::after { display: none; }
+    .resource-chain-item { grid-template-columns: 1fr; }
+}

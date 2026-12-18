@@ -4,7 +4,7 @@ export interface ManifestEntry {
     relativePath: string;
     sizeBytes: number;
     sha256: string;
-    role: 'FILE' | 'COVER' | 'AD_INSERT';
+    role: 'FILE' | 'COVER' | 'AD_INSERT' | 'DISCLAIMER';
 }
 
 export interface AssetManifest {
@@ -61,7 +61,7 @@ export function buildManifest(input: readonly ManifestEntry[]): AssetManifest {
         const relativePath = normalizeRelativePath(entry.relativePath);
         const { sizeBytes, sha256, role } = entry;
         if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(sha256)) throw new TypeError('Invalid SHA-256');
-        if (role !== 'FILE' && role !== 'COVER' && role !== 'AD_INSERT') throw new TypeError('Invalid manifest role');
+        if (role !== 'FILE' && role !== 'COVER' && role !== 'AD_INSERT' && role !== 'DISCLAIMER') throw new TypeError('Invalid manifest role');
         totalSizeBytes = addSize(totalSizeBytes, sizeBytes);
         const key = relativePath.toUpperCase().normalize('NFC');
         if (files.has(key)) throw new TypeError('Duplicate manifest path');

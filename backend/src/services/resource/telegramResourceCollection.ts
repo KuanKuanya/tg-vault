@@ -1,5 +1,6 @@
 import { pool, query } from '../../db/index.js';
-import { createResourceCandidate } from './resourceService.js';
+import { createCollectionTask, runCollectionTaskWithItems } from './collectionScheduler.js';
+import type { IngestRawItem } from './rawRevisionService.js';
 import type { TelegramResourceMedia } from './telegramResourceMedia.js';
 
 export type TelegramResourceCollectionConfig = {
@@ -117,6 +118,19 @@ function extractSources(text: string, preserveUnknownLinks: boolean): ParsedSour
 
 function extractTags(text: string): string[] {
     return Array.from(new Set(Array.from(text.matchAll(/#[\p{L}\p{N}_-]+/gu)).map(match => match[0].slice(1))));
+}
+
+function fallbackTags(input: { resourceType: string; category: string | null; releaseYear: number | null; sources: ParsedSource[] }): string[] {
+    const raw = [
+        input.resourceType,
+        input.category || '',
+        ...input.sources.map(source => source.name),
+        input.releaseYear == null ? '' : String(input.releaseYear),
+    ];
+    return Array.from(new Set(raw
+        .map(value => cleanText(String(value || '')))
+        .filter(value => value.length > 0 && value.length <= 24 && value !== '通用资源' && !value.startsWith('其他'))))
+        .slice(0, 8);
 }
 
 function inferType(text: string): string {
@@ -247,20 +261,24 @@ export function parseTelegramResourceMessage(message: TelegramMessageLike, confi
     if (!text) return [];
     const sources = extractSources(text, config.preserveUnknownLinks);
     if (!sources.length) return [];
-    const tags = extractTags(text);
+    const hashtags = extractTags(text);
     const titles = candidateTitles(text, config.splitCatalogMessages);
     const categoryHint = explicitCategory(text) || '';
-    const classificationText = [titles.join(' '), categoryHint, tags.join(' ')].join(' ');
+    const classificationText = [titles.join(' '), categoryHint, hashtags.join(' ')].join(' ');
     const resourceType = inferType(classificationText);
     const category = categoryFromText(classificationText, resourceType);
     if (config.resourceTypes.length && !config.resourceTypes.some(item => item === resourceType)) return [];
+    const releaseYear = extractYear(text);
+    const tags = hashtags.length
+        ? hashtags
+        : fallbackTags({ resourceType, category, releaseYear, sources });
     return titles.map(title => ({
         title,
         description: descriptionFromText(text, title),
         resourceType,
         category,
         tags,
-        releaseYear: extractYear(text),
+        releaseYear,
         sources,
         confidence: Math.min(0.98, 0.55 + (sources.length ? 0.2 : 0) + (tags.length ? 0.1 : 0) + (title.length > 5 ? 0.1 : 0)),
     }));
@@ -282,22 +300,29 @@ function messageUrl(source: string, id: number): string | null {
     }
 }
 
-function messagePayload(message: TelegramMessageLike, source: string, parsed: ParsedResource, media: TelegramResourceMedia | null) {
+/** Telegram 来源流键：每个频道（peer）一条独立流，游标与任务代次互不干扰。 */
+export function telegramStreamKey(source: string): string {
+    return `telegram:${source}`;
+}
+
+/** 原始消息键：总方案 §5.3 规定 telegram:{source_peer}:{message_id}。 */
+export function telegramMessageKey(source: string, id: number): string {
+    return `telegram:${source}:${id}`;
+}
+
+function messageMetadata(message: TelegramMessageLike, source: string, media: TelegramResourceMedia | null) {
     const hasMedia = Boolean(message.media);
     return {
-        telegram: {
-            source,
-            messageId: messageId(message),
-            messageUrl: messageUrl(source, messageId(message)),
-            capturedAt: message.date ? new Date(message.date * 1000).toISOString() : new Date().toISOString(),
-            views: Number.isSafeInteger(message.views) ? message.views : null,
-            forwards: Number.isSafeInteger(message.forwards) ? message.forwards : null,
-            comments: Number.isSafeInteger(message.replies?.replies) ? message.replies?.replies : null,
-            groupedId: message.groupedId == null ? null : String(message.groupedId),
-            hasMedia,
-            media: media || (hasMedia ? { status: 'unavailable' } : { status: 'none' }),
-        },
-        parser: { profile: 'auto', confidence: parsed.confidence, sources: parsed.sources },
+        source,
+        messageId: messageId(message),
+        messageUrl: messageUrl(source, messageId(message)),
+        capturedAt: message.date ? new Date(message.date * 1000).toISOString() : new Date().toISOString(),
+        views: Number.isSafeInteger(message.views) ? message.views : null,
+        forwards: Number.isSafeInteger(message.forwards) ? message.forwards : null,
+        comments: Number.isSafeInteger(message.replies?.replies) ? message.replies?.replies : null,
+        groupedId: message.groupedId == null ? null : String(message.groupedId),
+        hasMedia,
+        media: media || (hasMedia ? { status: 'unavailable' } : { status: 'none' }),
     };
 }
 
@@ -390,6 +415,8 @@ export async function collectTelegramResourceCandidates(input: { subscriptionId:
     let messages = 0;
     let skipped = 0;
     let maxMessageId = Math.max(collection.lastMessageId, Number(input.throughMessageId || 0));
+    const streamKey = telegramStreamKey(input.source);
+    const items: IngestRawItem[] = [];
     for (const message of input.messages) {
         const id = messageId(message);
         if (!id || id <= collection.lastMessageId) continue;
@@ -402,47 +429,76 @@ export async function collectTelegramResourceCandidates(input: { subscriptionId:
         const media = config.captureMedia && input.captureMedia
             ? await input.captureMedia(message).catch(() => null)
             : null;
-        for (const [index, resource] of parsed.entries()) {
-            const externalKey = `telegram:${input.source}:${id}:${index}`;
-            await createResourceCandidate({
-                sourceId: String(collection.sourceId),
-                externalKey,
-                title: resource.title,
-                description: resource.description,
-                resourceType: resource.resourceType,
-                tags: resource.tags,
-                releaseYear: resource.releaseYear,
-                category: resource.category,
-                coverUrl: media?.coverUrl,
-                confidence: resource.confidence,
-                normalizedData: {
-                    sources: resource.sources,
-                    telegram: { source: input.source, messageId: id, messageUrl: messageUrl(input.source, id) },
-                    ...(media ? { media } : {}),
-                },
-                rawContent: {
-                    contentType: 'telegram_message',
+        candidates += parsed.length;
+        // 原始消息键按总方案 §5.3：telegram:{source_peer}:{message_id}；
+        // 候选键在解析阶段按拆条序号派生：telegram:{source_peer}:{message_id}:{index}。
+        items.push({
+            externalKey: telegramMessageKey(input.source, id),
+            contentType: 'telegram_message',
+            title: parsed[0]?.title ?? null,
+            body: text,
+            payload: {
+                telegram: messageMetadata(message, input.source, media),
+                resources: parsed.map(resource => ({
                     title: resource.title,
-                    body: text,
-                    payload: messagePayload(message, input.source, resource, media),
-                    capturedAt: message.date ? new Date(message.date * 1000).toISOString() : null,
-                },
-            }, undefined, {
-                subscriptionId: input.subscriptionId,
-                messageId: id,
-                partIndex: index,
-                parserVersion: TELEGRAM_RESOURCE_PARSER_VERSION,
-            });
-            candidates += 1;
-        }
+                    description: resource.description,
+                    resourceType: resource.resourceType,
+                    category: resource.category,
+                    tags: resource.tags,
+                    releaseYear: resource.releaseYear,
+                    sources: resource.sources,
+                    confidence: resource.confidence,
+                    coverUrl: media?.coverUrl ?? null,
+                    // 归一化数据沿用旧采集路径的字段形状，接管后候选指纹保持稳定，
+                    // 存量候选不会因为链路切换被重置为待审核。
+                    normalizedData: {
+                        sources: resource.sources,
+                        telegram: { source: input.source, messageId: id, messageUrl: messageUrl(input.source, id) },
+                        ...(media ? { media } : {}),
+                    },
+                })),
+            },
+            mediaRefs: media ? [media] : [],
+            sourceOrder: { sequence: id },
+            attachmentIdentity: { peer: input.source, messageId: id },
+            capturedAt: message.date ? new Date(message.date * 1000).toISOString() : null,
+            parserVersion: TELEGRAM_RESOURCE_PARSER_VERSION,
+        });
     }
+
+    let ingest: { revisionsCreated: number; parseJobsEnqueued: number; unchanged: number; historicalOnly: number; cursorVersionAfter: number } | null = null;
+    if (items.length) {
+        // 新链路接管：采集任务 → 事务化收件（快照/修订/解析任务/游标）→ 异步解析候选。
+        const created = await createCollectionTask(pool, {
+            sourceId: String(collection.sourceId),
+            streamKey,
+            taskKind: 'scheduled',
+            idempotencyKey: `telegram:${input.source}:${maxMessageId}:${items.length}`,
+            params: {
+                subscriptionId: input.subscriptionId,
+                source: input.source,
+                parserVersion: TELEGRAM_RESOURCE_PARSER_VERSION,
+            },
+        });
+        const result = await runCollectionTaskWithItems(pool, created.task.id, items, { messageId: maxMessageId });
+        ingest = result.ingest;
+    }
+
     await query(
         `UPDATE telegram_channel_subscriptions
          SET resource_last_message_id = GREATEST(resource_last_message_id, $2),
              resource_last_scan_at = NOW(), resource_last_success_at = NOW(), resource_last_error = NULL,
              resource_last_result = $3::jsonb, updated_at = NOW()
          WHERE id = $1`,
-        [input.subscriptionId, maxMessageId, JSON.stringify({ status: 'success', candidates, messages, skipped })],
+        [input.subscriptionId, maxMessageId, JSON.stringify({
+            status: 'success',
+            candidates,
+            messages,
+            skipped,
+            revisionsCreated: ingest?.revisionsCreated ?? 0,
+            parseJobsEnqueued: ingest?.parseJobsEnqueued ?? 0,
+            cursorVersionAfter: ingest?.cursorVersionAfter ?? null,
+        })],
     );
     return { candidates, messages, skipped };
 }

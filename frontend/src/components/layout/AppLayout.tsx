@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Folder, Settings, Menu, X, Star, LogOut, ListChecks, ListFilter, Monitor, Moon, Sun, UploadCloud, ExternalLink, Sparkles, CircleHelp, Download, Network } from "../ui/icons";
+import { Folder, Settings, Menu, X, Star, LogOut, ListChecks, ListFilter, Monitor, Moon, Sun, UploadCloud, ExternalLink, Sparkles, CircleHelp, Download, Network, Gauge, Package, Globe, Image, ShieldAlert } from "../ui/icons";
 import { cn } from "../../lib/utils";
 import { useTranslation } from "react-i18next";
 import { normalizeLocale } from "../../i18n/registry";
@@ -10,9 +10,9 @@ import { useTheme } from "../../hooks/useTheme";
 import "./shell.css";
 
 const shellCopy = {
-    'zh-CN': { about: '关于', workspace: '工作空间', management: '管理', console: '文件管理控制台', navigation: '主导航', skip: '跳到主要内容' },
-    en: { about: 'About', workspace: 'Workspace', management: 'Management', console: 'File management console', navigation: 'Main navigation', skip: 'Skip to main content' },
-    ru: { about: 'О проекте', workspace: 'Рабочее пространство', management: 'Управление', console: 'Управление файлами', navigation: 'Основная навигация', skip: 'Перейти к содержимому' },
+    'zh-CN': { about: '关于', workspace: '工作空间', resources: '资源工作台', management: '管理', console: '文件管理控制台', navigation: '主导航', skip: '跳到主要内容' },
+    en: { about: 'About', workspace: 'Workspace', resources: 'Resources', management: 'Management', console: 'File management console', navigation: 'Main navigation', skip: 'Skip to main content' },
+    ru: { about: 'О проекте', workspace: 'Рабочее пространство', resources: 'Ресурсы', management: 'Управление', console: 'Управление файлами', navigation: 'Основная навигация', skip: 'Перейти к содержимому' },
 };
 
 const ThemeSwitch = () => {
@@ -198,6 +198,12 @@ export const AppLayout = ({ children, activeCategory, onCategoryChange, storageS
         { id: "favorites", href: "/files/favorites", icon: Star, label: t("sidebar.favorites") },
         { id: "tasks", href: "/tasks", icon: ListChecks, label: t("sidebar.tasks") },
         { id: "resource-candidates", href: "/resource-candidates", icon: Sparkles, label: t("sidebar.resourceCandidates") },
+        { id: "resource-operations", href: "/resource-operations", icon: ListChecks, label: t("sidebar.resourceOperations") },
+        { id: "resource-chain", href: "/resource-chain", icon: Package, label: t("resourceChain.nav") },
+        { id: "resource-sources", href: "/resource-sources", icon: Globe, label: t("resourceSources.nav") },
+        { id: "resource-images", href: "/resource-images", icon: Image, label: t("resourceImages.nav") },
+        { id: "resource-automation", href: "/resource-automation", icon: Gauge, label: t("sidebar.resourceAutomation") },
+        { id: "resource-scale", href: "/resource-scale", icon: ShieldAlert, label: t("resourceScale.nav") },
         ...(qbittorrentEnabled ? [{ id: 'downloads', href: '/downloads', icon: Download, label: t('qbittorrent.nav') }] : []),
         { id: "subscriptions", href: "/subscriptions", icon: ListFilter, label: t('sidebar.subscriptions') },
         { id: "mcp", href: "/ai-access", icon: Network, label: t("mcp.nav") },
@@ -229,6 +235,7 @@ export const AppLayout = ({ children, activeCategory, onCategoryChange, storageS
                     <span className="tv-nav-group">{copy.workspace}</span>
                     {categories.map(cat => (
                         <React.Fragment key={cat.id}>
+                            {cat.id === 'resource-candidates' && <span className="tv-nav-group">{copy.resources}</span>}
                             {cat.id === 'mcp' && <span className="tv-nav-group">{copy.management}</span>}
                             <SidebarItem {...cat} isActive={activeCategory === cat.id} onNavigate={onCategoryChange ? () => handleTabClick(cat.id) : undefined} />
                         </React.Fragment>

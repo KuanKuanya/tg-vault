@@ -1,6 +1,6 @@
 {
   "baselineChecksum": "9e7cc7ee2f07f9563d0bb8bdcfdd54719c0b9c203bf9023fd2c88ff1d15235c1",
-  "schemaChecksum": "bff982d5ec0974b601effd9fb626490bd302a7ee5d689ee23efa76c7676bf89a",
+  "schemaChecksum": "6086abed2c34b2f08ead67f001eaef705106b98d2d940eec7e1cecbcf1e3336e",
   "migrations": [
     {
       "version": "2026082901",
@@ -201,6 +201,141 @@
       "version": "2026121506",
       "name": "resource_automation",
       "checksum": "db57619c23c9bb1dce7898d45498b1dcb23741fbf0774f752b516cbfbc729af3"
+    },
+    {
+      "version": "2026121507",
+      "name": "resource_cloud_saves",
+      "checksum": "88711c65962af01be0c688aa4571e8e2f5b2950c57393cd20074b7d6c97dddf0"
+    },
+    {
+      "version": "2026121508",
+      "name": "cloud_shares_halo_sync",
+      "checksum": "19f65f7c6781d07ffb750c26deb9beb3aa7386a6fc0738378e0222da2efdd112"
+    },
+    {
+      "version": "2026121601",
+      "name": "resource_core_ingest",
+      "checksum": "7e68a211844d7fe607ef5ba17868c0f421da1c256d2f0a0da4d410e845b474ba"
+    },
+    {
+      "version": "2026121602",
+      "name": "resource_master_edition",
+      "checksum": "66d2d9d5d72cb3052c176c7225b489fb01d0480ebb5bbe974abf851566fc64c0"
+    },
+    {
+      "version": "2026121603",
+      "name": "resource_audit_events",
+      "checksum": "2245c0e847150801abd511ea773fa85901db3161174eae5c2903caa46b03a94e"
+    },
+    {
+      "version": "2026121604",
+      "name": "halo_publication_binding",
+      "checksum": "f9066b2b77af057ed89ebc590bd677a6deda099774cf5b82dbeb7a6a234f7482"
+    },
+    {
+      "version": "2026121605",
+      "name": "distribution_execution_routes",
+      "checksum": "bd8de0047dc71f3f317f2a1fb3dc5f9a2787244f078956f4ebacdcea7fc7f1dc"
+    },
+    {
+      "version": "2026121606",
+      "name": "storage_manager",
+      "checksum": "cc60e0a40d2fca1cddbf123187fa50f8d485f037b7ecaba3a10c637368a1ab6d"
+    },
+    {
+      "version": "2026121607",
+      "name": "share_health",
+      "checksum": "fc511d764a39e83d17a9f23aeffa15ea3af6313c11058a1d88aaffb6478bfb00"
+    },
+    {
+      "version": "2026121608",
+      "name": "edition_tracking",
+      "checksum": "14854d636e0e0cea4cf54bd82e90d632790727bacdaa29ea5843c25628829163"
+    },
+    {
+      "version": "2026121609",
+      "name": "takedown_closure",
+      "checksum": "dda92eea2a367cbd65995d9fbef2fbd01b77df5f0fcfdea40905ac5a40a7651a"
+    },
+    {
+      "version": "2026121610",
+      "name": "operations_events",
+      "checksum": "b36f5e945bebcdffbd7ed665f4f31536a5e33de9c12067635b520d3c1feb9487"
+    },
+    {
+      "version": "2026121611",
+      "name": "m1_chain_takeover",
+      "checksum": "8e0d9a0a1ae9cdd2fb9eaa4c91adf40ba89b9bb1e6ee2c98f8b571e3f4468980"
+    },
+    {
+      "version": "2026121612",
+      "name": "m4_brand_assets",
+      "checksum": "f5669fd99bd18f198e73f0dc3f6d0d0949f11f4b0bac19bef2cc85c51352a029"
+    },
+    {
+      "version": "2026121613",
+      "name": "m5_ai_assist",
+      "checksum": "57b55c79a8856753b1d8e002fda86c3cb383573031e41e55dd49e74caabe7f42"
+    },
+    {
+      "version": "2026121614",
+      "name": "m6_multisource_images",
+      "checksum": "dba47f31f40c678f1fc1b43342dcc1d285c5861bc8d0850b341a5e291ea59073"
+    },
+    {
+      "version": "2026121615",
+      "name": "m6_image_ingest",
+      "checksum": "10f54a1e7a787cd3f82715a3927150858e8ef0dc05e3ba18d06fa59d0341f3b0"
+    },
+    {
+      "version": "2026121616",
+      "name": "m7_gray_release",
+      "checksum": "0c0fae631aca2fda9085e7c5321edf4edded35df10f0fca94f0f93b745bceb20"
+    },
+    {
+      "version": "2026121617",
+      "name": "m7_cost_metrics",
+      "checksum": "120324e461f8d4fcf8cce4043befdf24de0a780b1eb6997c77d9fec9a70d1994"
+    },
+    {
+      "version": "2026121618",
+      "name": "m7_multi_account",
+      "checksum": "62b7f2ddccf396984ec884674cfec3f1834fe5bcf13b19ab0cea4c4a2549552e"
+    },
+    {
+      "version": "2026121619",
+      "name": "m7_evaluation_replay",
+      "checksum": "6a4dfbe224c9b62da5b4ba35ad34c6fccf3f6b4bc892380c3c7388d00dfa6005"
+    },
+    {
+      "version": "2026121620",
+      "name": "m6_image_usage_revision",
+      "checksum": "7de7c9c7a1bbc1bacdb13d4a7aacb5ac274bf5970d77a32eca06b4207f95c56a"
+    },
+    {
+      "version": "2026121621",
+      "name": "m7_scale_batches",
+      "checksum": "cafff59f6e8537e1d9d17255476a1fd5fc36aa0e0b8363ed183a9a36fdd96d59"
+    },
+    {
+      "version": "2026121622",
+      "name": "m7_video_quota",
+      "checksum": "a81b4b89ea5fcc11c649274ed179ee1c014ef878b5b789be83f4bdf67927bcae"
+    },
+    {
+      "version": "2026121623",
+      "name": "p0_reconciliation_drift_types",
+      "checksum": "1dff192905836f58616a4250869e323d20018ec67511e5be1550b8df519062fc"
+    },
+    {
+      "version": "2026121624",
+      "name": "p0_emergency_takedown",
+      "checksum": "88fb4a2032336c557b0abf69ef0ffe5a0c8ed533178de8d410774969578c6e99"
+    },
+    {
+      "version": "2026121625",
+      "name": "p1_ai_job_lease",
+      "checksum": "d57e408d6d3c4a78a006b0ec981fa040151fa6f65e18034dc7e35a5b2a7bb3f0"
     }
   ]
 }

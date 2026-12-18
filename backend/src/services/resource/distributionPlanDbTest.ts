@@ -33,10 +33,13 @@ async function createFixture(database: pg.Pool, status = 'approved', kind = 'ORI
     const sourceId = (await database.query(`INSERT INTO resource_sources (kind, name) VALUES ('test', 'distribution plan') RETURNING id`)).rows[0].id;
     const candidateId = (await database.query(`INSERT INTO resource_candidates (source_id, external_key, title, status)
         VALUES ($1, 'fixture', 'Fixture resource', $2) RETURNING id`, [sourceId, status])).rows[0].id;
+    // 存储账号 (type, name) 唯一：夹具按调用次数取唯一名称。
     const accountId = (await database.query(`INSERT INTO storage_accounts (type, name, config, is_active)
-        VALUES ('baidu', 'fixture account', '{"accessToken":"must-not-leak"}'::jsonb, true) RETURNING id`)).rows[0].id;
+        VALUES ('baidu', $1, '{"accessToken":"must-not-leak"}'::jsonb, true) RETURNING id`,
+    [`fixture account ${randomUUID().slice(0, 8)}`])).rows[0].id;
     const quarkAccountId = (await database.query(`INSERT INTO storage_accounts (type, name, config, is_active)
-        VALUES ('quark', 'explicit target account', '{}'::jsonb, false) RETURNING id`)).rows[0].id;
+        VALUES ('quark', $1, '{}'::jsonb, true) RETURNING id`,
+    [`explicit target account ${randomUUID().slice(0, 8)}`])).rows[0].id;
     const fileId = (await database.query(`INSERT INTO files (name, stored_name, type, size, path)
         VALUES ('fixture.txt', 'fixture.txt', 'document', 3, 'fixture.txt') RETURNING id`)).rows[0].id;
     const setId = (await database.query(`INSERT INTO resource_asset_sets

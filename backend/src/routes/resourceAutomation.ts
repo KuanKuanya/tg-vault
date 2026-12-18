@@ -5,10 +5,21 @@ import { pool } from '../db/index.js';
 import { transaction } from '../db/transaction.js';
 import { requireAuth } from './auth.js';
 import { AutomationError } from '../services/resource/automationError.js';
-import { getGates, getPolicies, savePolicy, setGate, type GateInput } from '../services/resource/automationGates.js';
+import { getGates, getPolicies, savePolicy, setGate, GATE_MODES, type GateInput } from '../services/resource/automationGates.js';
 import { getCase, listCases, previewPolicy, replayAssessments, resolveCase } from '../services/resource/automationCases.js';
-import { canAnalyzeLocal, REASON_CODES, validatePolicy } from '../services/resource/shadowEvaluator.js';
+import { AUTOMATION_ACTIONS, canAnalyzeLocal, REASON_CODES, validatePolicy } from '../services/resource/shadowEvaluator.js';
+import { GRAY_STAGES, listGrayReleases, revokeGrayRelease, upsertGrayRelease, type GrayReleaseInput } from '../services/resource/grayReleaseService.js';
 import { lockShadowGates } from '../services/resource/automationGates.js';
+import {
+    EVALUATION_TASKS, EVALUATION_VERDICTS, getEvaluationRun, getEvaluationRunByKey, listEvaluationRuns,
+    runEvaluationReplay, type EvaluationThresholds, type EvaluationVerdict,
+} from '../services/resource/evaluationReplayService.js';
+import type { AiEvalChatFn, AiEvalSample } from '../services/resource/aiEvalHarness.js';
+import type { AiInputSource } from '../services/resource/aiRedactionService.js';
+import { readAiConfig, type AiTask } from '../services/resource/aiConfigService.js';
+import { AI_PROMPT_VERSION } from '../services/resource/aiPrompts.js';
+import { AI_SCHEMA_VERSION, AI_TASK_JSON_SCHEMAS } from '../services/resource/aiSchemas.js';
+import { callOllamaChat, checkOllamaHealth } from '../services/resource/aiProviderService.js';
 
 const router = Router();
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -60,11 +71,134 @@ function reason(value: unknown): string {
 }
 
 function parseScopeKey(value: unknown): string {
-    const parsed = text(value, 'scopeKey', 1, 60);
+    const parsed = text(value, 'scopeKey', 1, 80);
     if ((scopes as readonly string[]).includes(parsed)) return parsed;
+    const site = parsed.match(/^site:([a-z0-9][a-z0-9_-]{0,63})$/);
+    if (site) return `site:${site[1]}`;
     const match = parsed.match(/^source:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i);
     if (!match) invalid('scopeKey 无效');
     return `source:${match[1].toLowerCase()}`;
+}
+
+function parseAction(value: unknown): string {
+    const parsed = text(value, 'action', 1, 40);
+    if (!(AUTOMATION_ACTIONS as readonly string[]).includes(parsed)) invalid('action 无效');
+    return parsed;
+}
+
+function uuidList(value: unknown, name: string): string[] {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > 200) invalid(`${name}格式无效`);
+    const items = value.map((item, index) => uuid(item, `${name}[${index}]`));
+    if (new Set(items).size !== items.length) invalid(`${name}不能重复`);
+    return items;
+}
+
+/** 可空文本字段。 */
+function optionalText(value: unknown, name: string, max = 200): string | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string') invalid(`${name}格式无效`);
+    const normalized = value.trim();
+    if (normalized.length > max) invalid(`${name}长度无效`);
+    return normalized.length ? normalized : null;
+}
+
+/** 标签数组。 */
+function tagList(value: unknown, name: string): string[] {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > 30) invalid(`${name}格式无效`);
+    return value.map((item, index) => text(item, `${name}[${index}]`, 1, 64));
+}
+
+/** 评测样本的受控输入（只允许安全字段；链接与凭据由脱敏层拦截）。 */
+function parseEvalInput(value: unknown, name: string): AiInputSource {
+    const input = record(value, name);
+    onlyKeys(input, ['title', 'summary', 'body']);
+    return {
+        title: optionalText(input.title, `${name}.title`, 500),
+        summary: optionalText(input.summary, `${name}.summary`, 2000),
+        body: optionalText(input.body, `${name}.body`, 20000),
+    };
+}
+
+/** 评测样本（带标注）。 */
+function parseEvalSample(value: unknown, index: number): AiEvalSample {
+    const name = `dataset[${index}]`;
+    const sample = record(value, name);
+    onlyKeys(sample, ['id', 'kind', 'task', 'input', 'imageBase64', 'truth']);
+    const id = text(sample.id, `${name}.id`, 1, 64);
+    const kind = text(sample.kind, `${name}.kind`, 1, 10);
+    if (kind !== 'text' && kind !== 'image') invalid(`${name}.kind 无效`);
+    const truth = record(sample.truth, `${name}.truth`);
+    if (kind === 'text') {
+        onlyKeys(truth, ['title', 'description', 'resourceType', 'category', 'releaseYear', 'tags']);
+        const releaseYear = truth.releaseYear === undefined || truth.releaseYear === null
+            ? null : integer(truth.releaseYear, `${name}.truth.releaseYear`, 1900, 2100);
+        return {
+            id, kind: 'text',
+            input: parseEvalInput(sample.input, `${name}.input`),
+            truth: {
+                title: optionalText(truth.title, `${name}.truth.title`, 500),
+                description: optionalText(truth.description, `${name}.truth.description`, 2000),
+                resourceType: optionalText(truth.resourceType, `${name}.truth.resourceType`, 100),
+                category: optionalText(truth.category, `${name}.truth.category`, 100),
+                releaseYear,
+                tags: tagList(truth.tags, `${name}.truth.tags`),
+            },
+        };
+    }
+    onlyKeys(truth, ['imageType', 'contentCategory', 'tags', 'ad', 'nsfw']);
+    const nsfw = text(truth.nsfw, `${name}.truth.nsfw`, 1, 20);
+    if (!['safe', 'suggestive', 'explicit', 'unknown'].includes(nsfw)) invalid(`${name}.truth.nsfw 无效`);
+    if (typeof truth.ad !== 'boolean') invalid(`${name}.truth.ad 无效`);
+    const imageBase64 = text(sample.imageBase64, `${name}.imageBase64`, 1, 200000);
+    return {
+        id, kind: 'image',
+        input: parseEvalInput(sample.input, `${name}.input`),
+        imageBase64,
+        truth: {
+            imageType: text(truth.imageType, `${name}.truth.imageType`, 1, 100),
+            contentCategory: text(truth.contentCategory, `${name}.truth.contentCategory`, 1, 100),
+            tags: tagList(truth.tags, `${name}.truth.tags`),
+            ad: truth.ad,
+            nsfw: nsfw as 'safe' | 'suggestive' | 'explicit' | 'unknown',
+        },
+    };
+}
+
+/** 门槛覆盖项。 */
+function parseThresholds(value: unknown): EvaluationThresholds | undefined {
+    if (value === undefined || value === null) return undefined;
+    const source = record(value, 'thresholds');
+    onlyKeys(source, ['fabrication', 'severeImageError', 'classificationAccuracy', 'tagPrecision',
+        'humanAdoption', 'validationFailureRate', 'minSamples']);
+    const result: Record<string, number> = {};
+    for (const key of ['fabrication', 'severeImageError', 'classificationAccuracy', 'tagPrecision',
+        'humanAdoption', 'validationFailureRate']) {
+        const item = source[key];
+        if (item === undefined || item === null) continue;
+        if (typeof item !== 'number' || !Number.isFinite(item) || item < 0 || item > 1) invalid(`thresholds.${key} 无效`);
+        result[key] = item;
+    }
+    if (source.minSamples !== undefined && source.minSamples !== null) {
+        if (!Number.isSafeInteger(source.minSamples) || (source.minSamples as number) < 1 || (source.minSamples as number) > 500) {
+            invalid('thresholds.minSamples 无效');
+        }
+        result.minSamples = source.minSamples as number;
+    }
+    return result as EvaluationThresholds;
+}
+
+function parseEvaluationTask(value: unknown): AiTask {
+    const parsed = text(value, 'task', 1, 40);
+    if (!(EVALUATION_TASKS as readonly string[]).includes(parsed)) invalid('task 无效');
+    return parsed as AiTask;
+}
+
+function parseEvaluationVerdict(value: unknown): EvaluationVerdict {
+    const parsed = text(value, 'verdict', 1, 20);
+    if (!(EVALUATION_VERDICTS as readonly string[]).includes(parsed)) invalid('verdict 无效');
+    return parsed as EvaluationVerdict;
 }
 
 function utcTimestamp(value: unknown, name: string): string {
@@ -302,16 +436,188 @@ router.post('/resource-automation/gates', async (req, res) => {
         const body = record(req.body);
         onlyKeys(body, ['scopeKey', 'expectedGateVersion', 'mode', 'reason', 'policyRevisionId', 'afterMessageId']);
         const scopeKey = parseScopeKey(body.scopeKey);
-        if (body.mode !== 'paused' && body.mode !== 'shadow') invalid('mode 无效');
+        if (typeof body.mode !== 'string' || !(GATE_MODES as readonly string[]).includes(body.mode)) invalid('mode 无效');
         const gate: GateInput = { scopeKey, expectedGateVersion: integer(body.expectedGateVersion, 'expectedGateVersion'),
-            mode: body.mode, reason: reason(body.reason) };
-        if (scopeKey.startsWith('source:') && gate.mode === 'shadow') {
+            mode: body.mode as GateInput['mode'], reason: reason(body.reason) };
+        if (scopeKey.startsWith('source:') && gate.mode !== 'paused') {
             gate.policyRevisionId = body.policyRevisionId === null ? null : uuid(body.policyRevisionId, 'policyRevisionId');
             gate.afterMessageId = integer(body.afterMessageId, 'afterMessageId');
-        } else if (body.policyRevisionId !== undefined || body.afterMessageId !== undefined) invalid('非来源影子开关不能设置来源策略或水位');
+        } else if (body.policyRevisionId !== undefined || body.afterMessageId !== undefined) invalid('非来源闸门不能设置来源策略或水位');
         return executeWrite(req, res, gate as unknown as JsonRecord, '/api/resource-automation/gates',
             async (client, requestId) => ({ status: 201, body: await setGate(client, gate, requestId) as unknown as JsonRecord }));
     } catch (error) { return listError(res, error); }
+});
+
+router.get('/resource-automation/gray-releases', async (req, res) => {
+    try {
+        const { limit, offset } = page(req.query);
+        const scopeKey = req.query.scopeKey === undefined ? undefined : parseScopeKey(req.query.scopeKey);
+        const action = req.query.action === undefined ? undefined : parseAction(req.query.action);
+        res.json(await transaction(pool, client => listGrayReleases(client, { scopeKey, action }, limit, offset)));
+    } catch (error) { listError(res, error); }
+});
+
+router.post('/resource-automation/gray-releases', async (req, res) => {
+    try {
+        const body = record(req.body);
+        onlyKeys(body, ['scopeKey', 'action', 'stage', 'rolloutPercent', 'allowList', 'denyList',
+            'policyRevisionId', 'effectiveFrom', 'effectiveUntil', 'reason', 'modelDigest', 'promptVersion']);
+        const stage = text(body.stage, 'stage', 1, 20);
+        if (!(GRAY_STAGES as readonly string[]).includes(stage)) invalid('stage 无效');
+        const parsed: GrayReleaseInput = {
+            scopeKey: parseScopeKey(body.scopeKey),
+            action: parseAction(body.action) as GrayReleaseInput['action'],
+            stage: stage as GrayReleaseInput['stage'],
+            rolloutPercent: body.rolloutPercent === undefined ? 0 : integer(body.rolloutPercent, 'rolloutPercent', 0, 100),
+            allowList: uuidList(body.allowList, 'allowList'),
+            denyList: uuidList(body.denyList, 'denyList'),
+            policyRevisionId: body.policyRevisionId === undefined || body.policyRevisionId === null
+                ? null : uuid(body.policyRevisionId, 'policyRevisionId'),
+            effectiveFrom: body.effectiveFrom === undefined ? null : utcTimestamp(body.effectiveFrom, 'effectiveFrom'),
+            effectiveUntil: body.effectiveUntil === undefined ? null : utcTimestamp(body.effectiveUntil, 'effectiveUntil'),
+            reason: reason(body.reason),
+            // 回放门槛绑定的 (模型, 提示词) 组合：给出时按该组合校验回放评测。
+            modelDigest: body.modelDigest === undefined ? null : text(body.modelDigest, 'modelDigest', 1, 300),
+            promptVersion: body.promptVersion === undefined ? null : text(body.promptVersion, 'promptVersion', 1, 100),
+        };
+        return executeWrite(req, res, parsed as unknown as JsonRecord, '/api/resource-automation/gray-releases',
+            async (client, requestId) => ({ status: 201, body: await upsertGrayRelease(client, parsed, requestId) as unknown as JsonRecord }));
+    } catch (error) { return listError(res, error); }
+});
+
+router.delete('/resource-automation/gray-releases/:id', async (req, res) => {
+    try {
+        const body = record(req.body ?? {});
+        onlyKeys(body, ['reason']);
+        const id = uuid(req.params.id, '灰度档 ID');
+        const parsed = { id, reason: reason(body.reason) };
+        return executeWrite(req, res, parsed as unknown as JsonRecord, `/api/resource-automation/gray-releases/${id}`,
+            async (client, requestId) => ({ status: 200, body: await revokeGrayRelease(client, id, parsed, requestId) as unknown as JsonRecord }));
+    } catch (error) { return listError(res, error); }
+});
+
+/** 回放评测运行台账（总方案 §13.7）：列表。 */
+router.get('/resource-automation/evaluation-runs', async (req, res) => {
+    try {
+        const { limit, offset } = page(req.query);
+        const task = req.query.task === undefined ? undefined : parseEvaluationTask(req.query.task);
+        const verdict = req.query.verdict === undefined ? undefined : parseEvaluationVerdict(req.query.verdict);
+        const from = req.query.from === undefined ? undefined : utcTimestamp(req.query.from, 'from');
+        const to = req.query.to === undefined ? undefined : utcTimestamp(req.query.to, 'to');
+        if (from && to && Date.parse(from) >= Date.parse(to)) invalid('to 必须晚于 from');
+        const modelDigest = req.query.modelDigest === undefined ? undefined : text(req.query.modelDigest, 'modelDigest', 1, 300);
+        const promptVersion = req.query.promptVersion === undefined ? undefined : text(req.query.promptVersion, 'promptVersion', 1, 100);
+        const runKey = req.query.runKey === undefined ? undefined : text(req.query.runKey, 'runKey', 1, 300);
+        const sourceScope = req.query.sourceScope === undefined ? undefined : text(req.query.sourceScope, 'sourceScope', 1, 120);
+        res.json(await transaction(pool, client => listEvaluationRuns(client, {
+            task, verdict, from, to, modelDigest, promptVersion, runKey, sourceScope, limit, offset,
+        })));
+    } catch (error) { listError(res, error); }
+});
+
+/** 回放评测运行详情。 */
+router.get('/resource-automation/evaluation-runs/:id', async (req, res) => {
+    try {
+        const id = uuid(req.params.id, '评测运行 ID');
+        const run = await transaction(pool, client => getEvaluationRun(client, id));
+        if (!run) throw new AutomationError('NOT_FOUND');
+        res.json({ run });
+    } catch (error) { listError(res, error); }
+});
+
+/**
+ * 触发一次离线回放评测。
+ *
+ * 边界：
+ * - **模型调用不在数据库事务内**：回放跑完后才落台账；
+ * - 幂等键是 run_key：已存在时复用既有运行记录（不重复回放）；
+ * - AI 开关关闭 / 模型不可用 ⇒ 明确失败并给稳定错误码，绝不返回 passed；
+ * - 写操作写审计（只记录结论，不记录样本素材）。
+ */
+router.post('/resource-automation/evaluation-runs', async (req, res) => {
+    const requestId = randomUUID();
+    try {
+        const body = record(req.body);
+        onlyKeys(body, ['task', 'runKey', 'dataset', 'datasetVersion', 'thresholds', 'sourceScope', 'reason',
+            'modelDigest', 'modelName', 'promptVersion', 'schemaVersion', 'taxonomyVersion', 'redactionVersion']);
+        const task = parseEvaluationTask(body.task);
+        const runKey = text(body.runKey, 'runKey', 1, 300);
+        if (!Array.isArray(body.dataset) || body.dataset.length < 1 || body.dataset.length > 500) invalid('dataset 数量必须为 1–500');
+        const dataset = body.dataset.map((item, index) => parseEvalSample(item, index));
+        const thresholds = parseThresholds(body.thresholds);
+        const datasetVersion = body.datasetVersion === undefined ? null : text(body.datasetVersion, 'datasetVersion', 1, 100);
+        const sourceScope = body.sourceScope === undefined ? null : text(body.sourceScope, 'sourceScope', 1, 120);
+        const note = body.reason === undefined ? null : reason(body.reason);
+
+        // 幂等：run_key 已存在 ⇒ 直接复用既有记录，绝不重复回放。
+        const existing = await getEvaluationRunByKey(pool, runKey);
+        if (existing) {
+            res.setHeader('X-Request-Id', requestId);
+            return res.status(200).json({ run: existing, reused: true, gates: [] });
+        }
+
+        const config = await readAiConfig(pool);
+        if (!config.enabled) {
+            throw new AutomationError('EVALUATION_AI_DISABLED', undefined, 'AI 全局开关未开启，无法回放评测');
+        }
+        const model = task === 'image_analyze' ? config.visionModel
+            : task === 'embedding' ? config.embeddingModel : config.textModel;
+        const health = await checkOllamaHealth({
+            baseUrl: config.baseUrl, textModel: config.textModel, visionModel: config.visionModel,
+            timeoutMs: Math.min(config.timeoutMs, 20_000),
+        });
+        const digest = health.reachable
+            ? (health.models.find(item => item.name === model)?.digest
+                ?? health.models.find(item => item.name.split(':')[0] === model.split(':')[0])?.digest)
+            : undefined;
+        const unavailable = !health.reachable
+            ? { code: 'AI_PROVIDER_UNREACHABLE', message: health.errorMessage ?? '无法连接 Ollama 服务' }
+            : (!digest ? { code: 'AI_MODEL_NOT_FOUND', message: 'Ollama 中不存在配置的模型' } : null);
+
+        // 模型不可用时也必须留下明确的失败证据（绝不静默当作通过）。
+        const chat: AiEvalChatFn = unavailable
+            ? async () => { throw Object.assign(new Error(unavailable.message), { code: unavailable.code }); }
+            : async (request) => {
+                const result = await callOllamaChat({
+                    baseUrl: config.baseUrl, model, messages: request.messages,
+                    schema: request.schema ?? AI_TASK_JSON_SCHEMAS[request.task],
+                    timeoutMs: config.timeoutMs, temperature: config.temperature,
+                    maxOutputTokens: config.maxOutputTokens, task: request.task,
+                });
+                return { content: result.content };
+            };
+
+        const result = await runEvaluationReplay(pool, {
+            task,
+            dataset,
+            modelDigest: body.modelDigest === undefined ? (digest ?? 'unavailable') : text(body.modelDigest, 'modelDigest', 1, 300),
+            modelName: body.modelName === undefined ? (model || 'unknown') : text(body.modelName, 'modelName', 1, 300),
+            promptVersion: body.promptVersion === undefined ? AI_PROMPT_VERSION : text(body.promptVersion, 'promptVersion', 1, 100),
+            schemaVersion: body.schemaVersion === undefined ? AI_SCHEMA_VERSION : text(body.schemaVersion, 'schemaVersion', 1, 100),
+            taxonomyVersion: body.taxonomyVersion === undefined ? config.taxonomyVersion : text(body.taxonomyVersion, 'taxonomyVersion', 1, 100),
+            redactionVersion: body.redactionVersion === undefined ? config.redactionVersion : text(body.redactionVersion, 'redactionVersion', 1, 100),
+            thresholds,
+            runKey,
+            datasetVersion,
+            sourceScope,
+            actor: 'web-admin',
+            requestId,
+            chat,
+        });
+
+        if (!result.reused) {
+            await pool.query(`INSERT INTO resource_audit_events
+                    (entity_type, entity_id, action, actor_type, actor_id, request_id, before_summary, after_summary, reason)
+                VALUES ('resource_evaluation_run', $1, 'evaluation_replay_run', 'operator', 'web-admin', $2, '{}'::jsonb, $3::jsonb, $4)`,
+            [result.run.id, requestId, JSON.stringify({
+                runKey: result.run.runKey, task: result.run.task, verdict: result.run.verdict,
+                blockerCode: result.run.blockerCode, sampleCount: result.run.sampleCount,
+                datasetSize: result.run.datasetSize, modelDigest: result.run.modelDigest,
+            }), note ?? '回放评测']);
+        }
+        res.setHeader('X-Request-Id', requestId);
+        return res.status(result.reused ? 200 : 201).json({ run: result.run, reused: result.reused, gates: result.gates });
+    } catch (error) { return parseError(res, error, requestId); }
 });
 
 router.post('/resource-shadow-assessments/replay', async (req, res) => {

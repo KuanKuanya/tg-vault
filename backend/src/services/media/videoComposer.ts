@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { link, lstat, mkdtemp, open, realpath, rm, rmdir } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { resolveFfmpegExecutable, resolveFfprobeExecutable } from '../../utils/ffmpegPath.js';
 
 const MAX_ADS = 10;
 const MAX_DURATION_SECONDS = 24 * 60 * 60;
@@ -257,7 +258,7 @@ export async function probeVideo(path: string, options: {
 }): Promise<VideoProbe> {
     if (!isAbsolute(path)) throw new VideoComposerError('UNSAFE_PATH');
     const result = await (options.commandRunner || runner).run({
-        executable: options.executable || 'ffprobe',
+        executable: options.executable || resolveFfprobeExecutable(),
         args: ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', path],
         cwd: options.cwd,
         signal: options.signal,
@@ -342,7 +343,7 @@ export async function composeVideo(input: {
             adProbes: adsWithProbe.map(ad => ad.probe),
             outputPath: stagedPath,
         });
-        const encoded = await commandRunner.run({ executable: options.ffmpegExecutable || 'ffmpeg', args, cwd: root, signal: input.signal, timeoutMs: input.timeoutMs ?? 3_600_000 });
+        const encoded = await commandRunner.run({ executable: options.ffmpegExecutable || resolveFfmpegExecutable(), args, cwd: root, signal: input.signal, timeoutMs: input.timeoutMs ?? 3_600_000 });
         if (input.signal?.aborted) throw new VideoComposerError('CANCELLED');
         if (encoded.exitCode !== 0) throw new VideoComposerError('COMMAND_FAILED');
         const outputInfo = await lstat(stagedPath).catch(() => null);

@@ -2,12 +2,48 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../../db/transaction.js';
 import { PanError, requireConfirmationId } from '../pan/panErrors.js';
-import type { PanProvider, ResolvedShare, ShareReceipt, TransferMode } from '../pan/panProvider.js';
+import type { PanProvider, PanRequest, ResolvedShare, ShareReceipt, TransferMode } from '../pan/panProvider.js';
 import { cancelPendingTargets, invalidateStaleDistributionOutputs, readDistributionFiles, type DistributionAssetSet } from './distributionEligibility.js';
+import {
+    DISTRIBUTION_ACCOUNT_WRITABLE_PREDICATE,
+    readDistributionAccountGateByTarget,
+    type DistributionAccountGate,
+} from './distributionAccountGate.js';
+import { findEffectiveFreezes, resolveCandidateFreezeScopes } from './freezeGate.js';
 import { transitionTarget, type DistributionTarget } from './distributionStateMachine.js';
+import {
+    computeEffectKey,
+    confirmOperation,
+    DistributionExecutionError,
+    hasBlockingOperation,
+    readRoute,
+    type ExecutionAction,
+    type ExecutionContext,
+    type ExecutionRoute,
+} from './distributionExecutionService.js';
+import {
+    buildDistributionExecutionContext,
+    DEFAULT_SHARE_AUDIENCE,
+    digestObjectRefs,
+    DISTRIBUTION_SHARE_PURPOSE,
+    joinTargetFolder,
+    runExecutionPipeline,
+    verifyExternalWrite,
+    type VerificationExpectation,
+} from './executionPipeline.js';
+import {
+    assertWriteAllowed,
+    commitReservation,
+    DEFAULT_VOLUME_KEY,
+    getStorageConfig,
+    releaseReservation,
+    reserveStorage,
+    StorageGovernanceError,
+} from './storageGovernanceService.js';
 
 export type DistributionProvider = Pick<PanProvider, 'name' | 'capabilities' | 'uploadFile' | 'getTransferStatus'
-    | 'remoteTransfer' | 'verifyTarget' | 'checkShare' | 'createShare'>;
+    | 'remoteTransfer' | 'verifyTarget' | 'checkShare' | 'createShare'>
+    & Partial<Pick<PanProvider, 'listTargetFiles'>>;
 type ReadFile = (fileId: string, offset: number, signal: AbortSignal) => AsyncIterable<Uint8Array>;
 type Stage = 'TRANSFERRING' | 'VERIFYING' | 'CREATING_SHARE';
 interface Work {
@@ -33,6 +69,8 @@ interface Work {
     recovering: boolean;
     cancelled: boolean;
     provider: DistributionProvider['name'];
+    candidate_source_id: string;
+    candidate_id: string;
 }
 
 interface Result {
@@ -97,9 +135,11 @@ async function cancelTask(client: PoolClient, work: Work) {
 const eligible = `FROM resource_distribution_targets target
     JOIN transfer_tasks task ON (task.source_type, task.id) = (target.transfer_task_source_type, target.transfer_task_id)
     JOIN resource_distribution_plans plan ON plan.id = target.plan_id
+    JOIN resource_candidates candidate ON candidate.id = plan.candidate_id
     JOIN storage_accounts account ON account.id = target.storage_account_id AND account.type = target.provider
     WHERE target.id = $1 AND plan.state IN ('QUEUED','RUNNING','PARTIAL_READY')
-      AND task.status IN ('pending','running','failed','cancelled')`;
+      AND task.status IN ('pending','running','failed','cancelled')
+      AND ${DISTRIBUTION_ACCOUNT_WRITABLE_PREDICATE}`;
 
 async function readCheckpoint(client: PoolClient, work: Work, asset: DistributionAssetSet, stage: Stage): Promise<Checkpoint | null> {
     const fileCount = work.file_count ?? 1;
@@ -139,7 +179,8 @@ async function claim(database: Pool, targetId: string, provider: DistributionPro
         const asset = await lockEligibleAsset(client, targetId, provider.name);
         if (!asset) return null;
         const { rows } = await client.query<Work>(`SELECT target.*, plan.source_ref, task.completed_items, task.transferred_bytes,
-            task.lease_token IS NOT NULL AS recovering, task.cancel_requested OR task.status = 'cancelled' AS cancelled
+            task.lease_token IS NOT NULL AS recovering, task.cancel_requested OR task.status = 'cancelled' AS cancelled,
+            candidate.source_id AS candidate_source_id, candidate.id AS candidate_id
             ${eligible} AND target.provider = $2 AND target.state NOT IN ('READY','BROKEN','FAILED_FINAL')
               AND (task.cancel_requested OR task.status = 'cancelled' OR task.lease_token IS NULL OR task.lease_expires_at <= clock_timestamp())
             FOR UPDATE OF plan, target, task`, [targetId, provider.name]);
@@ -169,7 +210,406 @@ async function claim(database: Pool, targetId: string, provider: DistributionPro
 
 type Claim = NonNullable<Awaited<ReturnType<typeof claim>>>;
 
-async function perform(work: Claim, provider: DistributionProvider, readFile: ReadFile): Promise<Result> {
+/** 预留结果：成功给出预留 ID，失败给出可写入错误码的原因。 */
+type ReservationOutcome = { ok: true; id: string } | { ok: false; code: string };
+
+/**
+ * 记录存储侧暂停原因。
+ *
+ * 只标注没有在跑的任务（有活跃租约的任务由它的执行者负责），错误码写明是存储高水位，
+ * 不能伪装成远端失败（远端失败会触发重试与对账，存储暂停只应等待）。
+ */
+async function recordStoragePause(database: Pool, targetId: string, code: string) {
+    await database.query(`UPDATE transfer_tasks SET error = $2, retryable = true, updated_at = now()
+        WHERE source_type = 'resource_distribution'
+          AND id = (SELECT transfer_task_id FROM resource_distribution_targets WHERE id = $1)
+          AND (lease_token IS NULL OR lease_expires_at <= clock_timestamp())`,
+    [targetId, code]);
+    await database.query(`UPDATE resource_distribution_targets SET last_error_code = $2, last_error = $2, updated_at = now()
+        WHERE id = $1 AND state NOT IN ('READY', 'BROKEN', 'FAILED_FINAL')`,
+    [targetId, code]);
+}
+
+/**
+ * 记录写入阻断原因（P0-01 账号闸门 / P0-02 冻结闸门共用）。
+ *
+ * 只标注没有在跑的任务（有活跃租约的任务由它的执行者负责），错误码写明阻断来源，
+ * 不能伪装成远端失败（远端失败会触发重试与对账，闸门阻断只应等待）。
+ */
+async function recordWriteBlocked(database: Pool, targetId: string, code: string) {
+    await database.query(`UPDATE transfer_tasks SET error = $2, retryable = true, updated_at = now()
+        WHERE source_type = 'resource_distribution'
+          AND id = (SELECT transfer_task_id FROM resource_distribution_targets WHERE id = $1)
+          AND (lease_token IS NULL OR lease_expires_at <= clock_timestamp())`,
+    [targetId, code]);
+    await database.query(`UPDATE resource_distribution_targets SET last_error_code = $2, last_error = $2, updated_at = now()
+        WHERE id = $1 AND state NOT IN ('READY','BROKEN','FAILED_FINAL')`,
+    [targetId, code]);
+}
+
+/** 账号侧写入阻断（暂停 / 排空 / 禁用）。 */
+async function recordAccountWriteBlocked(database: Pool, targetId: string, gate: DistributionAccountGate) {
+    await recordWriteBlocked(database, targetId, gate.code ?? 'ACCOUNT_DISABLED');
+}
+
+/**
+ * 领取之后立刻预留卷空间（总方案 §10.6「任务预留」）。
+ *
+ * - 幂等键 `distribution:<目标 id>:<执行代数>`：同一次执行重复调用不会重复占用空间；
+ * - 单任务预留额度是策略下限：估算不足时把差额计入最坏输出，保证预留不低于配置额度；
+ * - 预留失败不发起远端写入，由调用方撤销领取。
+ */
+async function reserveDistributionStorage(database: Pool, work: Claim): Promise<ReservationOutcome> {
+    const config = await getStorageConfig(DEFAULT_VOLUME_KEY, database);
+    const fileBytes = Math.max(0, Math.trunc(Number(work.checkpoint?.file?.sizeBytes ?? work.total_size_bytes ?? 0) || 0));
+    const estimatedInputBytes = fileBytes;
+    const estimatedOutputBytes = Math.max(fileBytes, Math.max(0, config.perTaskReservationBytes - fileBytes));
+    try {
+        const reservation = await reserveStorage({
+            volumeKey: DEFAULT_VOLUME_KEY,
+            ownerType: 'distribution',
+            ownerId: work.id,
+            estimatedInputBytes,
+            estimatedOutputBytes,
+            idempotencyKey: `distribution:${work.id}:${work.generation}`,
+        }, database);
+        return { ok: true, id: reservation.id };
+    } catch (error) {
+        return { ok: false, code: error instanceof StorageGovernanceError ? error.code : 'STORAGE_RESERVATION_FAILED' };
+    }
+}
+
+/** 预留失败：撤销领取，任务回到等待队列，错误码写明是存储侧原因。 */
+async function releaseClaimedWork(database: Pool, work: Claim, code: string) {
+    await database.query(`UPDATE transfer_tasks SET status = 'pending', stage = 'waiting', error = $2, retryable = true,
+        lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+        WHERE source_type = 'resource_distribution' AND id = $1`,
+    [work.transfer_task_id, code]);
+    // 目标状态回到领取前的样子：续传进度由清单检查点决定，不靠这里的阶段字段。
+    await database.query(`UPDATE resource_distribution_targets SET state = $2, stage = $3,
+        last_error_code = $4, last_error = $4, updated_at = now() WHERE id = $1`,
+    [work.id, work.state, work.stage, code]);
+}
+
+/** 分发链路的执行者（共用操作的所有者）。 */
+const EXECUTION_OWNER = 'distribution';
+/** 分发链路的执行身份（服务端事实）。 */
+const EXECUTION_ACTOR = { identity: 'service:distribution-worker', role: 'operator' } as const;
+
+/** 读取来源与动作的执行路由：未接管的来源仍走旧路径（网盘契约 §4.2 的接管模型）。 */
+async function readExecutionRoute(database: Pool, work: Claim, action: ExecutionAction): Promise<ExecutionRoute | null> {
+    return readRoute(database, { sourceType: 'resource_source', sourceId: work.candidate_source_id, action });
+}
+
+/** 授权判定输入：候选、来源修订、交付选择、资产集、策略修订与门禁全部来自服务端事实。 */
+async function buildWorkerContext(database: Pool, work: Claim, targetPath: string): Promise<ExecutionContext> {
+    return buildDistributionExecutionContext({
+        db: database,
+        targetId: work.id,
+        accountId: work.storage_account_id,
+        provider: work.provider,
+        targetPath,
+        actor: EXECUTION_ACTOR,
+    });
+}
+
+/** 独立核验所需的只读能力；缺少目录回读能力时不得确认远端写入。 */
+function requireReadOnlyProvider(provider: DistributionProvider, requestId: string) {
+    if (!provider.listTargetFiles) throw new PanError('PROVIDER_UNAVAILABLE', requestId);
+    return provider as DistributionProvider & { listTargetFiles: NonNullable<DistributionProvider['listTargetFiles']> };
+}
+
+/** 复制写入的效果键：提供方 + 账号 UUID + 规范化目标路径。 */
+function copyEffectKey(work: Claim, targetPath: string) {
+    return computeEffectKey({
+        kind: 'copy',
+        provider: work.provider,
+        accountId: work.storage_account_id,
+        targetPath,
+    });
+}
+
+/** 分享写入的效果键：提供方 + 账号 + 已核验对象 + 分享用途。 */
+function shareEffectKey(work: Claim, itemIds: readonly string[]) {
+    return computeEffectKey({
+        kind: 'share',
+        provider: work.provider,
+        accountId: work.storage_account_id,
+        objectRef: digestObjectRefs(itemIds),
+        sharePurpose: DISTRIBUTION_SHARE_PURPOSE,
+    });
+}
+
+/**
+ * 写入前的阻塞检查（网盘契约 §3 末段）。
+ *
+ * 同一效果键上存在未决操作（`reserved/sending/unknown/reconciling`）时不得发起新的远端写入；
+ * 调度、重排与手工重试都经过这一个入口。
+ */
+async function assertNotBlocked(database: Pool, effectKey: string, requestId: string): Promise<void> {
+    const blocking = await hasBlockingOperation(database, { effectKey });
+    if (blocking) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+}
+
+/** 授权判定与台账错误映射：明确拒绝为终态，临时等待可重试，冲突维持阻塞。 */
+function mapExecutionError(error: unknown, requestId: string): PanError {
+    if (error instanceof PanError) return error;
+    if (error instanceof DistributionExecutionError) {
+        if (error.code === 'EXECUTION_DENIED') return new PanError('ACCESS_DENIED', requestId);
+        if (error.code === 'EXECUTION_WAIT') return new PanError('RATE_LIMITED', requestId);
+        if (error.code === 'OPERATION_CONFLICT') return new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        if (error.code === 'EXECUTION_ROUTE_CHANGED' || error.code === 'EXECUTION_ROUTE_NOT_MANAGED') {
+            return new PanError('CONFLICT', requestId);
+        }
+        return new PanError('UNKNOWN_REMOTE_STATE', requestId);
+    }
+    return new PanError('UNKNOWN_REMOTE_STATE', requestId);
+}
+
+/** 分享核验的期望清单：目标目录下的每个文件都按清单回读（网盘契约 §3.5）。 */
+async function shareExpectations(database: Pool, work: Claim, verifiedIds: readonly string[]): Promise<VerificationExpectation[]> {
+    const { rows } = await database.query<{
+        relative_path: string; size_bytes: string; sha256: string; provider_item_id: string | null;
+    }>(`SELECT asset.relative_path, asset.size_bytes, asset.sha256, checkpoint.provider_item_id
+        FROM resource_distribution_targets target
+        JOIN resource_distribution_plans plan ON plan.id = target.plan_id
+        JOIN resource_assets asset ON asset.asset_set_id = plan.asset_set_id
+        LEFT JOIN resource_distribution_files checkpoint
+          ON checkpoint.asset_id = asset.id AND checkpoint.target_id = target.id AND checkpoint.verified_at IS NOT NULL
+        WHERE target.id = $1 ORDER BY asset.relative_path`, [work.id]);
+    return rows.map((row, index) => {
+        const relativePath = row.relative_path.normalize('NFC');
+        return {
+            name: relativePath.split('/').pop()!,
+            sizeBytes: Number(row.size_bytes),
+            sha256: row.sha256,
+            itemId: row.provider_item_id ?? verifiedIds[index] ?? null,
+            targetFolder: joinTargetFolder(work.target_folder, relativePath),
+        };
+    });
+}
+
+/** 已登记的分享收据（受限引用之外的产品数据）。 */
+async function readShareReceipt(database: Pool, targetId: string): Promise<ShareReceipt | null> {
+    const { rows } = await database.query<{
+        share_id: string; share_url: string; extraction_code: string | null; share_revision: string | null;
+    }>(`SELECT share_id, share_url, extraction_code, share_revision FROM resource_share_links
+        WHERE target_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, [targetId]);
+    const row = rows[0];
+    if (!row) return null;
+    return { shareId: row.share_id, shareUrl: row.share_url, extractionCode: row.extraction_code, revision: row.share_revision };
+}
+
+/** 目标已登记的分享代数：分享重建时递增，进入业务幂等键。 */
+async function countShareLinks(database: Pool, targetId: string): Promise<number> {
+    const { rows } = await database.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM resource_share_links WHERE target_id = $1', [targetId]);
+    return Number(rows[0]?.count ?? 0);
+}
+
+/**
+ * 受台账约束的转存写入（网盘契约 §2、§3）。
+ *
+ * 写入经过共用操作：创建意图 → 领取 → 发送前复核 → 远端写入 → 保存结果 → 独立核验 → 确认。
+ * 同一目标路径的重复执行复用同一条共用操作，不会产生第二次远端写入。
+ */
+async function transferWithLedger(database: Pool, work: Claim, provider: DistributionProvider, request: PanRequest,
+    requestId: string, readFile: ReadFile, file: FileCheckpoint, name: string, targetFolder: string): Promise<Result> {
+    const effect = copyEffectKey(work, targetFolder);
+    await assertNotBlocked(database, effect.key, requestId);
+    if (work.transfer_mode === 'REMOTE_COPY'
+        && (!provider.capabilities.remoteCopy || work.source_ref.provider !== provider.name || !work.source_ref.fileId)) {
+        throw new PanError('PROVIDER_REJECTED', requestId);
+    }
+    const context = await buildWorkerContext(database, work, targetFolder);
+    const outcome = await runExecutionPipeline({
+        db: database,
+        sourceType: 'resource_source',
+        sourceId: work.candidate_source_id,
+        action: 'COPY',
+        target: {
+            targetId: work.id,
+            accountId: work.storage_account_id,
+            provider: work.provider,
+            effectKind: 'copy',
+            targetPath: targetFolder,
+        },        intent: {
+            manifestFingerprint: work.content_fingerprint,
+            targetContentVersion: work.content_fingerprint,
+            authorizationScope: `source:${work.candidate_source_id}`,
+        },
+        context,
+        owner: EXECUTION_OWNER,
+        requestId,
+        attemptSourceType: 'resource_distribution',
+        attemptTaskId: work.transfer_task_id,
+        write: async () => {
+            if (work.transfer_mode === 'REMOTE_COPY') {
+                const result = await provider.remoteTransfer({ ...request, operationId: file.operationId,
+                    share: work.source_ref, itemIds: [work.source_ref.fileId!], targetFolder });
+                if (result.operationId !== file.operationId) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+                if (!result.itemIds.length) {
+                    // 已受理但尚未给出对象：记录任务 ID，之后只读轮询，不重新提交。
+                    if (!result.providerTaskId) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+                    return { kind: 'accepted', providerTaskId: result.providerTaskId, receipt: { acceptedAt: result.acceptedAt } };
+                }
+                return { kind: 'succeeded', receipt: { itemIds: result.itemIds }, providerTaskId: result.providerTaskId };
+            }
+            const fileId = file.fileId;
+            if (!fileId) throw new PanError('SOURCE_NOT_FOUND', requestId);
+            const upload = await provider.uploadFile({ ...request, name, targetFolder, sizeBytes: file.sizeBytes,
+                sha256: file.sha256, operationId: file.operationId, readFrom: offset => readFile(fileId, offset, request.signal) });
+            if (upload.operationId !== file.operationId) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+            return { kind: 'succeeded', receipt: { itemIds: [upload.itemId] } };
+        },
+        verify: async context2 => {
+            const itemIds = Array.isArray(context2.receipt?.itemIds) ? context2.receipt.itemIds.map(String) : [];
+            return verifyExternalWrite({
+                provider: requireReadOnlyProvider(provider, requestId),
+                request: { accountRef: work.storage_account_id, requestId, signal: request.signal, timeoutMs: request.timeoutMs },
+                targetFolder,
+                expected: [{ name, sizeBytes: file.sizeBytes, sha256: file.sha256, itemId: itemIds[0] ?? null, targetFolder }],
+            });
+        },
+    });
+    const itemIds = Array.isArray(outcome.receipt?.itemIds) ? outcome.receipt.itemIds.map(String) : [];
+    if (outcome.kind === 'confirmed' || outcome.kind === 'reused') {
+        if (itemIds.length !== 1) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        return { state: 'TRANSFERRED', itemId: requireConfirmationId(itemIds[0], requestId) };
+    }
+    if (outcome.kind === 'accepted') {
+        if (!outcome.providerTaskId) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        return { state: 'TRANSFERRING', taskId: requireConfirmationId(outcome.providerTaskId, requestId) };
+    }
+    if (outcome.kind === 'failed') throw new PanError('PROVIDER_REJECTED', requestId);
+    throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+}
+
+/**
+ * 只读轮询后的台账收尾（网盘契约 §3.5）。
+ *
+ * 远端转存已受理时共用操作停留在 `sending`；轮询拿到对象后按清单独立核验，
+ * 核验通过才确认共用操作并释放同效果键的阻塞。
+ */
+async function completeLedgerCopy(database: Pool, work: Claim, provider: DistributionProvider, request: PanRequest,
+    requestId: string, file: FileCheckpoint, name: string, targetFolder: string, itemIds: readonly string[]): Promise<void> {
+    const effect = copyEffectKey(work, targetFolder);
+    const blocking = await hasBlockingOperation(database, { effectKey: effect.key });
+    if (!blocking?.operationId) return;
+    if (itemIds.length !== 1) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+    const verification = await verifyExternalWrite({
+        provider: requireReadOnlyProvider(provider, requestId),
+        request: { accountRef: work.storage_account_id, requestId, signal: request.signal, timeoutMs: request.timeoutMs },
+        targetFolder,
+        expected: [{ name, sizeBytes: file.sizeBytes, sha256: file.sha256, itemId: itemIds[0], targetFolder }],
+    });
+    if (verification.state !== 'verified') throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+    await confirmOperation(database, {
+        operationId: blocking.operationId,
+        receiptRef: { itemIds: [...itemIds] },
+        verifiedAt: verification.verifiedAt,
+        verification: verification.summary,
+    });
+}
+
+/**
+ * 受台账约束的分享创建（网盘契约 §3 第 5 步）。
+ *
+ * 分享创建后必须走独立核验（目标清单回读 + 分享可用性）才能标记成功；核验不通过不得确认。
+ */
+async function createShareWithLedger(database: Pool, work: Claim, provider: DistributionProvider, request: PanRequest,
+    requestId: string, checkpoint: Checkpoint): Promise<Result> {
+    const effect = shareEffectKey(work, checkpoint.verifiedIds);
+    await assertNotBlocked(database, effect.key, requestId);
+    const context = await buildWorkerContext(database, work, work.target_folder);
+    const rebuildGeneration = await countShareLinks(database, work.id);
+    let created: ShareReceipt | null = null;
+    const outcome = await runExecutionPipeline({
+        db: database,
+        sourceType: 'resource_source',
+        sourceId: work.candidate_source_id,
+        action: 'CREATE_SHARE',
+        target: {
+            targetId: work.id,
+            accountId: work.storage_account_id,
+            provider: work.provider,
+            effectKind: 'share',
+            objectRef: digestObjectRefs(checkpoint.verifiedIds),
+            sharePurpose: DISTRIBUTION_SHARE_PURPOSE,
+        },
+        intent: {
+            manifestFingerprint: work.content_fingerprint,
+            targetContentVersion: work.content_fingerprint,
+            shareAudience: DEFAULT_SHARE_AUDIENCE,
+            authorizationScope: `source:${work.candidate_source_id}`,
+            rebuildGeneration,
+        },
+        context,
+        owner: EXECUTION_OWNER,
+        requestId,
+        attemptSourceType: 'resource_distribution',
+        attemptTaskId: work.transfer_task_id,
+        write: async () => {
+            created = await provider.createShare({ ...request, operationId: work.share_operation_id, itemIds: checkpoint.verifiedIds });
+            return { kind: 'succeeded', receipt: { shareId: created.shareId, shareRevision: created.revision } };
+        },
+        verify: async writeContext => {
+            const shareId = typeof writeContext.receipt?.shareId === 'string' ? writeContext.receipt.shareId : null;
+            return verifyExternalWrite({
+                provider: requireReadOnlyProvider(provider, requestId),
+                request: { accountRef: work.storage_account_id, requestId, signal: request.signal, timeoutMs: request.timeoutMs },
+                targetFolder: work.target_folder,
+                expected: await shareExpectations(database, work, checkpoint.verifiedIds),
+                share: shareId ? { shareId } : null,
+            });
+        },
+    });
+    if (outcome.kind === 'confirmed') {
+        if (!created) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        return { state: 'READY', receipt: created };
+    }
+    if (outcome.kind === 'reused') {
+        const receipt = await readShareReceipt(database, work.id);
+        if (!receipt) throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        return { state: 'READY', receipt };
+    }
+    if (outcome.kind === 'failed') throw new PanError('PROVIDER_REJECTED', requestId);
+    throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+}
+
+/**
+ * 未知结果的只读对账（网盘契约 §3.5）。
+ *
+ * 先按回执与任务 ID 查询分享对象，再列精确目标目录核验清单；核验通过后确认共用操作并释放阻塞。
+ */
+async function reconcileShareWithLedger(database: Pool, work: Claim, provider: DistributionProvider, request: PanRequest,
+    requestId: string, checkpoint: Checkpoint): Promise<Result> {
+    const effect = shareEffectKey(work, checkpoint.verifiedIds);
+    const health = await provider.checkShare({ ...request, operationId: work.share_operation_id });
+    if (health.state !== 'HEALTHY' || !health.receipt.shareUrl.trim() || !health.receipt.shareId.trim()) {
+        throw new PanError('SHARE_INVALID', requestId);
+    }
+    const verification = await verifyExternalWrite({
+        provider: requireReadOnlyProvider(provider, requestId),
+        request: { accountRef: work.storage_account_id, requestId, signal: request.signal, timeoutMs: request.timeoutMs },
+        targetFolder: work.target_folder,
+        expected: await shareExpectations(database, work, checkpoint.verifiedIds),
+        share: { shareId: health.receipt.shareId },
+    });
+    if (verification.state !== 'verified') throw new PanError('UNKNOWN_REMOTE_STATE', requestId);
+    const blocking = await hasBlockingOperation(database, { effectKey: effect.key });
+    if (blocking?.operationId) {
+        await confirmOperation(database, {
+            operationId: blocking.operationId,
+            receiptRef: { shareId: health.receipt.shareId },
+            verifiedAt: verification.verifiedAt,
+            verification: verification.summary,
+        });
+    }
+    return { state: 'READY', receipt: health.receipt };
+}
+
+async function perform(work: Claim, provider: DistributionProvider, readFile: ReadFile, database: Pool): Promise<Result> {
     const requestId = randomUUID();
     const signal = AbortSignal.timeout(50_000);
     const request = { accountRef: work.storage_account_id, requestId, signal, timeoutMs: 50_000 };
@@ -184,6 +624,16 @@ async function perform(work: Claim, provider: DistributionProvider, readFile: Re
         if (work.stage === 'CREATING_SHARE') {
             const shareRequest = { ...request, operationId: work.share_operation_id };
             if (checkpoint.verifiedIds.length !== checkpoint.fileCount) throw new PanError('CONFLICT', requestId);
+            const route = await readExecutionRoute(database, work, 'CREATE_SHARE');
+            if (route?.routeState === 'managed') {
+                return reconcile
+                    ? await reconcileShareWithLedger(database, work, provider, request, requestId, checkpoint)
+                    : await createShareWithLedger(database, work, provider, request, requestId, checkpoint);
+            }
+            if (!reconcile) {
+                // 旧路径同样受共用台账的阻塞约束：同一效果键存在未决写入时不得发起新的远端写入。
+                await assertNotBlocked(database, shareEffectKey(work, checkpoint.verifiedIds).key, requestId);
+            }
             const created = reconcile ? null : await provider.createShare({ ...shareRequest, itemIds: checkpoint.verifiedIds });
             const health = await provider.checkShare(created ? { ...request, shareId: requireConfirmationId(created.shareId, requestId) } : shareRequest);
             if (health.state !== 'HEALTHY' || !health.receipt.shareUrl.trim() || !health.receipt.shareId.trim()
@@ -200,9 +650,21 @@ async function perform(work: Claim, provider: DistributionProvider, readFile: Re
         if (work.stage === 'TRANSFERRING') {
             if (reconcile || work.provider_task_id) {
                 const result = await provider.getTransferStatus({ ...request, operationId, providerTaskId: work.provider_task_id ?? undefined });
-                return result.state === 'COMPLETED' ? confirmed(result.itemIds) :
-                    { state: 'TRANSFERRING', taskId: requireConfirmationId(result.providerTaskId, requestId) };
+                if (result.state === 'COMPLETED') {
+                    const route = await readExecutionRoute(database, work, 'COPY');
+                    if (route?.routeState === 'managed') {
+                        await completeLedgerCopy(database, work, provider, request, requestId, file, name, targetFolder, result.itemIds);
+                    }
+                    return confirmed(result.itemIds);
+                }
+                return { state: 'TRANSFERRING', taskId: requireConfirmationId(result.providerTaskId, requestId) };
             }
+            const route = await readExecutionRoute(database, work, 'COPY');
+            if (route?.routeState === 'managed') {
+                return await transferWithLedger(database, work, provider, request, requestId, readFile, file, name, targetFolder);
+            }
+            // 旧路径同样受共用台账的阻塞约束：同一效果键存在未决写入时不得发起新的远端写入。
+            await assertNotBlocked(database, copyEffectKey(work, targetFolder).key, requestId);
             if (work.transfer_mode === 'REMOTE_COPY') {
                 if (!provider.capabilities.remoteCopy || work.source_ref.provider !== provider.name || !work.source_ref.fileId) {
                     throw new PanError('PROVIDER_REJECTED', requestId);
@@ -227,7 +689,7 @@ async function perform(work: Claim, provider: DistributionProvider, readFile: Re
         const state = work.completed_items + 1 < checkpoint.fileCount ? 'WAITING' : 'CREATING_SHARE';
         return { state, verifiedAt: verified.verifiedAt };
     } catch (cause) {
-        const error = cause instanceof PanError ? cause : new PanError('UNKNOWN_REMOTE_STATE', requestId);
+        const error = cause instanceof PanError ? cause : mapExecutionError(cause, requestId);
         const active: DistributionTarget = work.stage === 'TRANSFERRING'
             ? { state: work.stage, providerTaskId: work.provider_task_id ?? undefined }
             : { state: work.stage, itemIds: [work.provider_item_id!] };
@@ -305,8 +767,55 @@ async function settle(client: PoolClient, work: Claim, outcome: Result) {
 }
 
 export async function processDistributionStep(database: Pool, targetId: string, provider: DistributionProvider, readFile: ReadFile) {
+    // 存储闸门：高水位只暂停新写入，撤回、下架、清理与对账不受影响（总方案 §10.6、§16.2）。
+    // 没有观测记录时闸门放行：没有证据不等于高水位。
+    const allowance = await assertWriteAllowed('distribution', database);
+    if (!allowance.allowed) {
+        await recordStoragePause(database, targetId, allowance.code ?? 'STORAGE_WRITE_PAUSED');
+        return 'idle' as const;
+    }
+    // P0-01 统一分发写入检查（第一道）：账号被暂停 / 排空 / 禁用时，
+    // 已排队但尚未领取的目标也不得继续推进，更不得发起远端写入。
+    const gate = await readDistributionAccountGateByTarget(database, targetId);
+    if (gate && !gate.writable) {
+        await recordAccountWriteBlocked(database, targetId, gate);
+        return 'idle' as const;
+    }
     const work = await claim(database, targetId, provider);
     if (!work) return 'idle' as const;
-    const result = await perform(work, provider, readFile);
+    const reservation = await reserveDistributionStorage(database, work);
+    if (!reservation.ok) {
+        // 预留失败不发起远端写入：撤销领取并把存储侧原因写进错误码。
+        await releaseClaimedWork(database, work, reservation.code);
+        return 'idle' as const;
+    }
+    // P0-01 统一分发写入检查（第二道）：领取与远端写入之间账号状态可能已经变化，
+    // 远端写入前再核一次，保证「新增写入为零」。
+    const preflight = await readDistributionAccountGateByTarget(database, targetId);
+    if (preflight && !preflight.writable) {
+        await releaseClaimedWork(database, work, preflight.code ?? 'ACCOUNT_DISABLED');
+        await recordAccountWriteBlocked(database, targetId, preflight);
+        return 'idle' as const;
+    }
+    // P0-02 冻结闸门：冻结的内容不得继续分发写入（已排队的目标同样阻断）。
+    const frozen = await findEffectiveFreezes(database, await resolveCandidateFreezeScopes(database, work.candidate_id));
+    if (frozen.length) {
+        await releaseClaimedWork(database, work, 'FROZEN_BLOCKED');
+        await recordWriteBlocked(database, targetId, 'FROZEN_BLOCKED');
+        return 'idle' as const;
+    }
+    let result: Result;
+    try {
+        result = await perform(work, provider, readFile, database);
+    } catch (error) {
+        await releaseReservation(reservation.id, database, { reason: 'transfer_failed' }).catch(() => undefined);
+        throw error;
+    }
+    if (result.state === 'READY') {
+        await commitReservation(reservation.id, database);
+    } else {
+        await releaseReservation(reservation.id, database, { reason: `transfer_${result.state.toLowerCase()}` })
+            .catch(() => undefined);
+    }
     return transaction(database, client => settle(client, work, result));
 }

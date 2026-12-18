@@ -43,6 +43,12 @@ services:
         condition: service_completed_successfully
     environment:
       - &database-url DATABASE_URL=postgresql://tgvault:${DB_PASSWORD_URI:-${DB_PASSWORD:?DB_PASSWORD is required}}@postgres:5432/tgvault
+      - CLOUD_SAVE_QAS_URL=${CLOUD_SAVE_QAS_URL:-}
+      - CLOUD_SAVE_QAS_TOKEN=${CLOUD_SAVE_QAS_TOKEN:-}
+      - CLOUD_SAVE_QUARK_ACCOUNT=${CLOUD_SAVE_QUARK_ACCOUNT:-}
+      - CLOUD_SAVE_PCS_BIN=${CLOUD_SAVE_PCS_BIN:-}
+      - CLOUD_SAVE_PCS_CONFIG=${CLOUD_SAVE_PCS_CONFIG:-}
+      - CLOUD_SAVE_BAIDU_ACCOUNT=${CLOUD_SAVE_BAIDU_ACCOUNT:-}
       - PORT=${PORT:-51947}
       - NODE_ENV=production
       - TRUST_PROXY=${TRUST_PROXY:-loopback}
@@ -69,6 +75,7 @@ services:
       - AUTO_CLEANUP_ORPHANS=${AUTO_CLEANUP_ORPHANS:-true}
       - ORPHAN_CLEANUP_MIN_AGE_MS=${ORPHAN_CLEANUP_MIN_AGE_MS:-600000}
       - CORS_ORIGIN=${CORS_ORIGIN:-https://cloud.example.com}
+      - PUBLIC_MEDIA_BASE_URL=${PUBLIC_MEDIA_BASE_URL:-}
       - HALO_PUBLISH_ENABLED=${HALO_PUBLISH_ENABLED:-false}
       - HALO_ORIGIN=${HALO_ORIGIN:-}
       - HALO_PLATFORM_TOKEN=${HALO_PLATFORM_TOKEN:-}

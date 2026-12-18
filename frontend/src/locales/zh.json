@@ -113,6 +113,8 @@
     "tasks": "任务",
     "subscriptions": "订阅中心",
     "resourceCandidates": "资源审核",
+    "resourceOperations": "运营工作台",
+    "resourceAutomation": "采集规则观察",
     "collapse": "收起侧栏",
     "expand": "展开侧栏",
     "closeNavigation": "关闭导航菜单",
@@ -361,6 +363,7 @@
       "security": "安全",
       "telegram": "Telegram",
       "storage": "存储",
+      "halo": "Halo 同步",
       "maintenance": "维护"
     },
     "general": {

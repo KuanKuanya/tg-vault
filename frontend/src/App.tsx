@@ -32,6 +32,12 @@ const FILE_RENDER_WINDOW_SIZE = 200;
 const AboutPage = lazy(() => import("./components/pages/AboutPage").then(module => ({ default: module.AboutPage })));
 const FilesPage = lazy(() => import("./components/pages/FilesPage").then(module => ({ default: module.FilesPage })));
 const ResourceCandidatesPage = lazy(() => import("./components/pages/ResourceCandidatesPage"));
+const ResourceAutomationPage = lazy(() => import("./components/pages/ResourceAutomationPanel").then(module => ({ default: module.ResourceAutomationPanel })));
+const ResourceOperationsPage = lazy(() => import("./components/pages/ResourceOperationsPage").then(module => ({ default: module.ResourceOperationsPage })));
+const ResourceChainPage = lazy(() => import("./components/pages/ResourceChainPage").then(module => ({ default: module.ResourceChainPage })));
+const ResourceSourcesPage = lazy(() => import("./components/pages/ResourceSourcesPage").then(module => ({ default: module.ResourceSourcesPage })));
+const ResourceImagesPage = lazy(() => import("./components/pages/ResourceImagesPage").then(module => ({ default: module.ResourceImagesPage })));
+const ResourceScalePage = lazy(() => import("./components/pages/ResourceScalePage").then(module => ({ default: module.ResourceScalePage })));
 const DeleteAlert = lazy(() => import("./components/ui/DeleteAlert").then(module => ({ default: module.DeleteAlert })));
 const RenameModal = lazy(() => import("./components/ui/RenameModal").then(module => ({ default: module.RenameModal })));
 const MoveModal = lazy(() => import("./components/ui/MoveModal").then(module => ({ default: module.MoveModal })));
@@ -760,6 +766,18 @@ function App({ signOut, markUnauthenticated }: AppProps) {
             </Suspense>
           ) : currentCategory === "resource-candidates" ? (
             <Suspense fallback={<LazyFallback />}><ResourceCandidatesPage /></Suspense>
+          ) : currentCategory === "resource-automation" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceAutomationPage /></Suspense>
+          ) : currentCategory === "resource-operations" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceOperationsPage onNavigate={handleCategoryChange} /></Suspense>
+          ) : currentCategory === "resource-chain" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceChainPage /></Suspense>
+          ) : currentCategory === "resource-sources" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceSourcesPage /></Suspense>
+          ) : currentCategory === "resource-images" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceImagesPage /></Suspense>
+          ) : currentCategory === "resource-scale" ? (
+            <Suspense fallback={<LazyFallback />}><ResourceScalePage /></Suspense>
           ) : currentCategory === "tasks" ? (
             <Suspense fallback={<LazyFallback />}>
               <TasksPage onUnauthorized={markUnauthenticated} onOpenUploads={() => uploads.setOpen(true)} onShowAllTasks={() => navigateRoute(routeForCategory('tasks'))} initialAccountId={taskAccountId} qbittorrentEnabled={qbConfig?.enabled === true}

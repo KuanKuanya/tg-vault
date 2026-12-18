@@ -1,0 +1,65 @@
+.drive-account,
+.drive-account-title,
+.drive-account-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.drive-account {
+  border-top: 1px solid hsl(var(--border));
+  justify-content: space-between;
+  padding: 14px 0;
+  font-size: var(--tv-text-body);
+}
+.drive-account:last-child { padding-bottom: 0; }
+.drive-account-title > svg { color: hsl(var(--primary)); }
+.drive-account-name,
+.drive-account p {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+  font-size: var(--tv-text-meta);
+  margin: 0;
+  color: hsl(var(--muted-foreground));
+}
+.drive-account p[role="alert"],
+.drive-login [role="alert"] { color: hsl(var(--destructive)); }
+.drive-account :is(.tv-btn), .drive-dialog .tv-btn { min-height: 44px; }
+.drive-account .tv-btn, .drive-dialog .tv-btn { height: auto; white-space: normal; }
+.cloud-save .drive-account {
+  padding: 10px 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--tv-radius-control);
+  background: hsl(var(--muted) / .45);
+}
+.tv-dialog.drive-dialog { width: min(430px, 100%); }
+.drive-login {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 16px;
+}
+.drive-login-code {
+  display: grid;
+  width: min(100%, 248px);
+  aspect-ratio: 1;
+  place-items: center;
+  color: hsl(var(--primary));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--tv-radius-control);
+  overflow: hidden;
+}
+.drive-login-code img {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  padding: 12px;
+  background: white;
+  image-rendering: pixelated;
+}
+.drive-login-code p { padding: 12px; }
+@media (max-width: 480px) {
+  .drive-account-actions { gap: 8px; }
+  .drive-account-actions .tv-btn { padding-inline: 9px; }
+}

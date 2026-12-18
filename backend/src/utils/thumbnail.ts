@@ -6,6 +6,7 @@ import {
     ffmpegInputArgs, mediaThreads, mediaThumbnailTimeoutMs, MediaProcessTimeoutError,
     probeMedia, runMediaProcess, runMediaTask,
 } from './mediaControl.js';
+import { resolveFfmpegExecutable } from './ffmpegPath.js';
 
 const THUMBNAIL_DIR = path.resolve(process.env.THUMBNAIL_DIR || './data/thumbnails');
 
@@ -42,7 +43,7 @@ export async function generateThumbnail(
                 console.warn(`[Thumbnail] Duration probe failed for ${storedName}:`, error);
             }
             const screenshot = async (seconds: number) => {
-                await runMediaProcess(process.env.FFMPEG_PATH || 'ffmpeg', [
+                await runMediaProcess(resolveFfmpegExecutable(), [
                     '-ss', String(seconds), ...ffmpegInputArgs(), '-map', '0:v:0',
                     '-frames:v', '1', '-an', '-vf', 'scale=400:300:force_original_aspect_ratio=decrease',
                     '-threads', String(mediaThreads), '-c:v', 'libwebp', '-quality', '80', thumbPath,

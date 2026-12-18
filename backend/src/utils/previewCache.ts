@@ -7,6 +7,7 @@ import {
     runMediaProcess, runMediaTask,
 } from './mediaControl.js';
 import type { MediaProbeData } from './mediaControl.js';
+import { resolveFfmpegExecutable } from './ffmpegPath.js';
 
 const directory = path.resolve(process.env.PREVIEW_DIR || './data/previews');
 interface PreviewFlight {
@@ -112,7 +113,7 @@ export function generateMediaPreview(
                 await runMediaTask(() => sharp(source).rotate().resize(2048, 2048, { fit: 'inside', withoutEnlargement: true })
                     .webp({ quality: 86, effort: 4 }).toFile(target), workSignal);
             } else {
-                await runMediaProcess(process.env.FFMPEG_PATH || 'ffmpeg', [
+                await runMediaProcess(resolveFfmpegExecutable(), [
                     ...ffmpegInputArgs(), '-vf', 'scale=-2:720', '-c:v', 'libx264', '-c:a', 'aac',
                     '-threads', String(mediaThreads), '-preset', 'veryfast', '-crf', '23',
                     '-movflags', '+faststart', '-pix_fmt', 'yuv420p', '-profile:v', 'baseline',

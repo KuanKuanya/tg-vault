@@ -1,7 +1,8 @@
-.tv-dialog.resource-automation-dialog { width: min(1040px, 100%); max-height: min(92dvh, 900px); }
-.resource-automation-body { display: grid; gap: 14px; overflow: auto; min-height: 0; }
+.resource-automation-page { max-width: 1440px; margin-inline: auto; }
+.resource-automation-page .op-page-heading { align-items: flex-end; }
+.resource-automation-body { display: grid; gap: 16px; min-height: 0; }
 .resource-automation-toolbar { display: flex; align-items: end; gap: 10px; }
-.resource-automation-toolbar .op-field { flex: 1; }
+.resource-automation-toolbar .op-field { width: min(340px, 42vw); }
 .resource-automation-safety { padding: 10px 12px; border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-control); background: hsl(var(--muted) / .55); color: hsl(var(--muted-foreground)); font-size: var(--tv-text-meta); line-height: 1.55; }
 .resource-automation-tabs, .resource-automation-scope-tabs { display: flex; gap: 6px; overflow-x: auto; border-bottom: 1px solid hsl(var(--border)); }
 .resource-automation-tabs button, .resource-automation-scope-tabs button { flex: 0 0 auto; padding: 9px 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; }
@@ -35,15 +36,85 @@
 .resource-automation-case-head > div { display: grid; gap: 3px; min-width: 0; }
 .resource-automation-case-actions { display: grid; gap: 10px; padding-top: 8px; border-top: 1px solid hsl(var(--border)); }
 .automation-pager { margin-top: 0; }
-.resource-automation-dialog > .tv-modal-footer { justify-content: space-between; gap: 10px; }
-.resource-automation-dialog .tv-modal-footer .op-help { max-width: 70ch; }
 @media (max-width: 760px) {
+  .resource-automation-page .op-page-heading { align-items: stretch; }
+  .resource-automation-toolbar { align-items: end; }
+  .resource-automation-toolbar .op-field { width: auto; flex: 1; }
   .resource-automation-content { grid-template-columns: minmax(0, 1fr); }
   .resource-automation-heading { flex-direction: column; align-items: stretch; }
   .resource-automation-heading > .op-field { width: 100%; }
   .resource-automation-action-row { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 8px 0; }
   .resource-automation-action-row .op-input { width: 100%; }
   .resource-automation-gate-row > span:last-of-type { flex-basis: 100%; }
-  .resource-automation-dialog > .tv-modal-footer { align-items: flex-start; flex-direction: column; }
-  .resource-automation-dialog > .tv-modal-footer > .tv-btn { align-self: flex-end; }
+}
+
+.resource-automation-page { max-width: 1120px; }
+.resource-automation-guide { display: grid; gap: 14px; padding: 18px 20px; border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-panel); background: hsl(var(--card)); }
+.resource-automation-guide h2 { margin: 0; font-size: 17px; font-weight: 650; }
+.resource-automation-guide p { margin: 5px 0 0; color: hsl(var(--muted-foreground)); line-height: 1.55; }
+.resource-automation-guide-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.resource-automation-guide-details > div { min-width: 0; padding: 12px; border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-control); }
+.resource-automation-guide-details strong { font-size: 13px; }
+.resource-automation-guide-details p { margin-top: 4px; font-size: 13px; }
+.resource-automation-guide-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; padding: 0; list-style: none; }
+.resource-automation-guide-steps li { display: flex; align-items: flex-start; gap: 10px; line-height: 1.5; }
+.resource-automation-guide-number { display: grid; flex: 0 0 24px; height: 24px; place-items: center; border-radius: 50%; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); font-size: 12px; font-weight: 700; }
+.resource-automation-guide .resource-automation-guide-scope { margin: 0; padding: 10px 12px; border-radius: var(--tv-radius-control); background: hsl(var(--muted) / .5); }
+.resource-automation-guide .resource-automation-guide-ai { margin: 0; color: hsl(var(--foreground)); }
+.resource-automation-guide-ai strong { color: hsl(var(--primary)); }
+.resource-automation-page .op-page-heading { align-items: flex-start; }
+.resource-automation-page .op-page-heading h1 { font-size: 30px; letter-spacing: -.025em; }
+.resource-automation-toolbar .op-field { width: min(440px, 42vw); }
+.resource-automation-body { gap: 18px; font-size: 14px; }
+.resource-automation-safety { display: grid; gap: 4px; padding: 13px 16px; border-color: hsl(var(--primary) / .2); background: hsl(var(--primary) / .045); font-size: 14px; }
+.resource-automation-safety strong { color: hsl(var(--foreground)); font-size: 15px; }
+.resource-automation-tabs { gap: 8px; padding: 0 0 8px; }
+.resource-automation-tabs button { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; padding: 9px 14px; font-size: 14px; }
+.resource-automation-tab-number { display: grid; width: 24px; height: 24px; place-items: center; border: 1px solid hsl(var(--border)); border-radius: 50%; font-size: 12px; font-weight: 650; }
+.resource-automation-tabs button.is-active .resource-automation-tab-number { border-color: hsl(var(--primary) / .25); background: hsl(var(--primary) / .1); color: hsl(var(--primary)); }
+.resource-automation-content { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.resource-automation-section { gap: 16px; padding: 20px; }
+.resource-automation-heading h3 { font-size: 18px; }
+.resource-automation-heading p { margin-top: 6px; font-size: 14px; }
+.resource-automation-scope-tabs { gap: 8px; }
+.resource-automation-scope-tabs button { min-height: 40px; padding: 8px 14px; font-size: 14px; }
+.resource-automation-gate-row { display: grid; grid-template-columns: auto auto minmax(240px, 1fr) auto; align-items: end; gap: 12px; }
+.resource-automation-gate-row > .op-badge { align-self: center; padding: 7px 10px; font-size: 13px; }
+.resource-automation-gate-version { align-self: center; color: hsl(var(--muted-foreground)); font-size: 12px; white-space: nowrap; }
+.resource-automation-gate-row .op-field { font-size: 13px; }
+.resource-automation-gate-row .op-field small { color: hsl(var(--muted-foreground)); font-size: 12px; font-weight: 400; line-height: 1.45; }
+.resource-automation-gate-row > .tv-btn { min-height: 42px; white-space: nowrap; }
+.resource-automation-policy-settings { border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-control); background: hsl(var(--muted) / .28); }
+.resource-automation-policy-settings > summary { padding: 14px 16px; color: hsl(var(--primary)); font-size: 14px; font-weight: 650; cursor: pointer; }
+.resource-automation-policy-settings[open] > summary { border-bottom: 1px solid hsl(var(--border)); }
+.resource-automation-advanced { border-top: 1px solid hsl(var(--border)); padding-top: 12px; }
+.resource-automation-advanced > summary { width: fit-content; min-height: 40px; padding: 8px 0; color: hsl(var(--primary)); font-size: 13px; font-weight: 600; cursor: pointer; }
+.resource-automation-advanced-content { display: grid; max-width: 720px; gap: 14px; padding: 8px 0 4px; }
+.resource-automation-policy-form { display: grid; max-width: 900px; gap: 16px; padding: 18px; }
+.resource-automation-checks { gap: 8px; }
+.resource-automation-checks label { min-height: 38px; padding: 6px 10px; border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-control); background: hsl(var(--card)); font-size: 13px; }
+.resource-automation-action-row { grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); min-height: 48px; font-size: 13px; }
+.resource-automation-action-row .op-input { min-height: 40px; }
+.resource-automation-policy-form .op-field { font-size: 13px; }
+.resource-automation-history { padding: 10px 0; }
+.resource-automation-table { font-size: 13px; }
+.resource-automation-table th, .resource-automation-table td { padding: 12px 10px; }
+.resource-automation-case { gap: 10px; padding: 16px; }
+.resource-automation-case small, .resource-automation-history time, .resource-automation-history .op-help { font-size: 12px; }
+@media (max-width: 1050px) {
+  .resource-automation-gate-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .resource-automation-gate-row > .op-badge, .resource-automation-gate-version { align-self: center; }
+}
+@media (max-width: 760px) {
+  .resource-automation-page .op-page-heading h1 { font-size: 26px; }
+  .resource-automation-toolbar .op-field { width: auto; }
+  .resource-automation-guide { padding: 15px; }
+  .resource-automation-guide-details { grid-template-columns: minmax(0, 1fr); }
+  .resource-automation-guide-steps { grid-template-columns: minmax(0, 1fr); }
+  .resource-automation-section { padding: 15px; }
+  .resource-automation-gate-row { grid-template-columns: minmax(0, 1fr); }
+  .resource-automation-gate-row > .tv-btn { width: 100%; }
+  .resource-automation-policy-form { padding: 14px; }
+  .resource-automation-action-row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 0; }
+  .resource-automation-action-row .op-input { width: 100%; }
 }

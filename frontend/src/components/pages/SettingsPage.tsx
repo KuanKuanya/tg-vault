@@ -22,6 +22,7 @@ import { TelegramUserAccountsPanel } from "./TelegramUserAccountsPanel";
 import { StorageSettings } from './StorageSettings';
 import { SettingsField, SettingsFormLayout, SettingsRow, SettingsSection, SettingsWorkspace } from "./SettingsPresentation";
 import { QbittorrentSettings } from './QbittorrentSettings';
+import { HaloSyncSettings } from './HaloSyncSettings';
 
 interface SettingsPageProps {
     storageStats?: StorageStats | null;
@@ -994,6 +995,10 @@ export const SettingsPage = ({ storageStats, onSignedOut, onOpenTasksForAccount,
                 />
             </SettingsSection>
             </div>}
+
+            {activeSection === 'halo' && <SettingsWorkspace guide={null}>
+                <HaloSyncSettings />
+            </SettingsWorkspace>}
 
             {activeSection === 'storage' && <StorageSettings
                 config={config}

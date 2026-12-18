@@ -13,20 +13,55 @@ test('empty-database snapshot bootstrap includes every migration and resource di
     await withEmptyDatabase(async database => {
         const status = await migrateDatabase(database);
         assert.equal(status.current, true);
-        assert.equal(status.applied.at(-1)?.version, '2026121506');
+        // 迁移链会继续追加（2026121613 AI、2026121614 多来源与图片），因此这里断言「已应用包含最新版本」
+        // 而不是「最后一条就是最新版本」。
+        assert.ok(status.applied.some(row => row.version === '2026121613'),
+            'AI 迁移 2026121613 必须出现在迁移账本中');
         const result = await database.query(`SELECT table_name FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name LIKE 'resource_%'
             ORDER BY table_name`);
-        assert.deepEqual(result.rows.map(row => row.table_name), [
-            'resource_ad_insertion_items', 'resource_ad_insertion_plans', 'resource_asset_sets', 'resource_assets',
+        const expected = [
+            'resource_ad_insertion_items', 'resource_ad_insertion_plans', 'resource_ai_inference_cache', 'resource_ai_jobs',
+            'resource_ai_suggestions',
+            'resource_asset_heads', 'resource_asset_sets', 'resource_assets',
+            'resource_audit_events',
             'resource_automation_gate_events', 'resource_automation_gate_heads', 'resource_automation_requests',
-            'resource_candidates', 'resource_distribution_files', 'resource_distribution_plans', 'resource_distribution_schedule',
-            'resource_distribution_targets', 'resource_halo_publish_outbox', 'resource_manual_shares',
-            'resource_processing_items', 'resource_processing_jobs', 'resource_processing_policies', 'resource_publish_queue', 'resource_raw_contents',
+            'resource_brand_assets',
+            'resource_candidate_parts', 'resource_candidates', 'resource_cloud_save_rules', 'resource_cloud_shares',
+            'resource_collection_tasks', 'resource_delivery_selections',
+            'resource_distribution_files', 'resource_distribution_plans', 'resource_distribution_schedule',
+            'resource_distribution_targets', 'resource_duplicate_cluster_members', 'resource_duplicate_clusters',
+            'resource_edition_episode_updates', 'resource_edition_source_coverage', 'resource_edition_tracking_config',
+            'resource_editions', 'resource_execution_routes', 'resource_external_operations',
+            'resource_freeze_records',
+            'resource_halo_publish_outbox', 'resource_halo_publish_step_attempts', 'resource_halo_publish_steps',
+            'resource_halo_reconciliation_blocks', 'resource_manual_shares',
+            'resource_master_bindings', 'resource_masters',
+            'resource_operation_action_receipts', 'resource_operation_attempts',
+            'resource_operation_incident_members', 'resource_operation_incidents', 'resource_operational_metric_snapshots',
+            'resource_parse_jobs',
+            'resource_processing_items', 'resource_processing_jobs', 'resource_processing_policies',
+            'resource_publication_bindings', 'resource_publication_items', 'resource_publication_keys', 'resource_publish_queue',
+            'resource_raw_contents',
+            'resource_raw_heads', 'resource_raw_revisions', 'resource_raw_snapshots',
+            'resource_reconciliation_findings', 'resource_reconciliation_runs',
             'resource_review_case_events', 'resource_review_case_members', 'resource_review_cases', 'resource_reviews',
-            'resource_shadow_assessments', 'resource_shadow_replay_batches', 'resource_share_links', 'resource_source_policy_revisions',
-            'resource_source_revisions', 'resource_sources',
-        ]);
+            'resource_shadow_assessments', 'resource_shadow_replay_batches',
+            'resource_share_health_checks', 'resource_share_health_states', 'resource_share_links',
+            'resource_source_cursors',
+            'resource_source_policy_revisions', 'resource_source_revisions', 'resource_sources',
+            'resource_stale_episode_alerts',
+            'resource_storage_cleanup_items', 'resource_storage_cleanup_runs', 'resource_storage_config',
+            'resource_storage_orphan_files', 'resource_storage_orphan_scans', 'resource_storage_reservations',
+            'resource_storage_volumes',
+            'resource_takedown_actions', 'resource_takedown_metrics', 'resource_takedown_requests',
+        ];
+        const actual = result.rows.map(row => String(row.table_name));
+        // 后续迁移（如 2026121614 多来源与图片）会继续增加 resource_% 表，因此这里断言
+        // 「既有表不得缺失」，并对本里程碑新增的三张 AI 表做严格集合断言。
+        assert.deepEqual(expected.filter(table => !actual.includes(table)), []);
+        assert.deepEqual(actual.filter(table => table.startsWith('resource_ai_')).sort(),
+            ['resource_ai_inference_cache', 'resource_ai_jobs', 'resource_ai_suggestions']);
         assert.equal((await migrateDatabase(database)).current, true);
     });
 });

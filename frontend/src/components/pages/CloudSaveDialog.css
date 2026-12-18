@@ -1,0 +1,36 @@
+.tv-dialog.cloud-save { width: min(740px, 100%); }
+.cloud-save .tv-modal-heading { align-self: center; }
+.cloud-save .tv-modal-body { padding-top: 12px; }
+.cloud-save .tv-modal-body > * + * { margin-top: 12px; }
+.cloud-save-tabs, .cloud-save-target { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.cloud-save-tabs { background: hsl(var(--muted)); border-radius: var(--tv-radius-control); padding: 4px; }
+.cloud-save-tabs button { cursor: pointer; color: hsl(var(--muted-foreground)); font-weight: 550; border-radius: var(--tv-radius-control); }
+.cloud-save-tabs button[aria-pressed=true] { background: hsl(var(--card)); color: hsl(var(--primary)); box-shadow: 0 1px 3px hsl(var(--foreground) / .1); }
+.cloud-save-tabs .op-badge { margin-inline-start: 4px; }
+.cloud-save-target { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; min-width: 0; border: 0; padding: 0; }
+.cloud-save-target .op-field { min-width: 0; }
+.cloud-save-target span, .cloud-save-line, .cloud-save-list > *, .cloud-save-check { display: flex; align-items: center; gap: 10px; }
+.cloud-save-line, .cloud-save-list article { justify-content: space-between; }
+.cloud-save-line > div, .cloud-save-list article > div { min-width: 0; overflow-wrap: anywhere; }
+.cloud-save-line > button, .cloud-save-list svg { flex-shrink: 0; }
+.cloud-save-list { max-height: min(32dvh, 320px); overflow-y: auto; overscroll-behavior: contain; border: 1px solid hsl(var(--border)); border-radius: var(--tv-radius-control); }
+.cloud-save-list:empty { display: none; }
+.cloud-save-list > * { padding: 9px 12px; overflow-wrap: anywhere; }
+.cloud-save-list > * + * { border-top: 1px solid hsl(var(--border)); }
+.cloud-save-list label, .cloud-save-check, .cloud-save input[type=checkbox] { cursor: pointer; }
+.cloud-save-list label:has(:checked) { background: hsl(var(--primary) / .07); }
+.cloud-save-list label:hover { background: hsl(var(--muted)); }
+.cloud-save input[type=checkbox] { width: 18px; height: 18px; flex-shrink: 0; accent-color: hsl(var(--primary)); }
+.cloud-save :is(button, .op-input, .cloud-save-list label, .cloud-save-check) { min-height: 44px; }
+.cloud-save :is(button, input, select):focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 1px; }
+.cloud-save-tasks { max-height: min(46dvh, 440px); }
+.cloud-save-state { display: grid; justify-items: end; flex-shrink: 0; gap: 7px; }
+.cloud-save-state button { max-width: 160px; }
+.cloud-save .op-help { font-size: var(--tv-text-meta); line-height: 1.55; color: hsl(var(--muted-foreground)); }
+@media (max-width: 520px) {
+  .cloud-save-target { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .cloud-save-tabs button { font-size: var(--tv-text-meta); }
+  .cloud-save .tv-modal-footer { position: sticky; bottom: 0; background: hsl(var(--card)); }
+  .cloud-save .tv-modal-footer button { flex: 1; }
+  .resource-candidates-page .op-page-heading > .op-actions { flex-wrap: wrap; max-width: 100%; }
+}

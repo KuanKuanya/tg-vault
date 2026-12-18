@@ -159,11 +159,11 @@ export function ResourceProcessingDialog({ candidate, onClose, onPlanCreated }: 
                 {current && current.files.length > 2000 && ['scan', 'insert', 'distribute'].includes(section)
                     && <p className="op-help">{t('resourceReview.processing.tooMany')}</p>}
                 {current && current.files.length <= 2000 && section === 'scan' && <AdScan assets={current} actions={actions} />}
-                {current && current.files.length <= 2000 && section === 'insert' && (current.kind === 'ORIGINAL' || !inventory.adSets.length
+                {current && current.files.length <= 2000 && section === 'insert' && (current.kind === 'ORIGINAL'
                     ? <div className="op-empty op-empty--compact">
-                        <p>{t(current.kind === 'ORIGINAL' ? 'resourceReview.processing.cleanFirst' : 'resourceReview.processing.registerFirst')}</p>
-                        <Button onClick={() => navigate(current.kind === 'ORIGINAL' ? 'scan' : 'materials')}>
-                            {t(current.kind === 'ORIGINAL' ? 'resourceReview.processing.scan' : 'resourceReview.processing.materials')}<ArrowRight aria-hidden="true" />
+                        <p>{t('resourceReview.processing.cleanFirst')}</p>
+                        <Button onClick={() => navigate('scan')}>
+                            {t('resourceReview.processing.scan')}<ArrowRight aria-hidden="true" />
                         </Button>
                     </div>
                     : <AdInsertion assets={current} adSets={inventory.adSets} candidateId={candidate.id} actions={actions} />)}

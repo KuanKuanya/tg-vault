@@ -21,7 +21,8 @@ export type ShadowReasonCode = typeof REASON_CODES[number];
 
 export interface AutomationPolicy {
     scope: {
-        siteKey: 'default';
+        /** 站点键：多站点部署时区分策略适用范围（default 为默认站点）。 */
+        siteKey: string;
         resourceTypes: ResourceType[];
         validFrom: string;
         validUntil: string;
@@ -61,7 +62,12 @@ export interface SnapshotInput {
     description: string | null;
     sources: unknown;
     body: string | null;
+    /** 请求方站点键；给出时必须与策略 scope.siteKey 一致，否则判为 OUT_OF_SCOPE。 */
+    siteKey?: string;
 }
+
+/** 合法站点键：小写字母数字开头，可含下划线与连字符，最长 64 字符。 */
+export const SITE_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -82,7 +88,8 @@ function validTimestamp(value: unknown): value is string {
 export function validatePolicy(value: unknown): AutomationPolicy {
     if (!isObject(value) || !hasOnlyKeys(value, ['scope', 'actions', 'rightsEvidence'])
         || !isObject(value.scope) || !hasOnlyKeys(value.scope, ['siteKey', 'resourceTypes', 'validFrom', 'validUntil'])
-        || value.scope.siteKey !== 'default' || !Array.isArray(value.scope.resourceTypes)
+        || typeof value.scope.siteKey !== 'string' || !SITE_KEY_PATTERN.test(value.scope.siteKey)
+        || !Array.isArray(value.scope.resourceTypes)
         || value.scope.resourceTypes.length === 0 || value.scope.resourceTypes.length > RESOURCE_TYPES.length
         || value.scope.resourceTypes.some(type => typeof type !== 'string' || !(RESOURCE_TYPES as readonly string[]).includes(type))
         || new Set(value.scope.resourceTypes).size !== value.scope.resourceTypes.length
@@ -118,7 +125,8 @@ function validDate(value: string): number | null {
     return Number.isFinite(time) ? time : null;
 }
 
-function policyReason(policy: AutomationPolicy, action: AutomationAction, now: string, resourceType: string): ShadowReasonCode | null {
+function policyReason(policy: AutomationPolicy, action: AutomationAction, now: string, resourceType: string, siteKey?: string): ShadowReasonCode | null {
+    if (siteKey !== undefined && policy.scope.siteKey !== siteKey) return 'OUT_OF_SCOPE';
     if (!policy.scope.resourceTypes.includes(resourceType as ResourceType)) return 'OUT_OF_SCOPE';
     const current = validDate(now);
     const start = validDate(policy.scope.validFrom);
@@ -138,9 +146,9 @@ function policyReason(policy: AutomationPolicy, action: AutomationAction, now: s
     return null;
 }
 
-export function canAnalyzeLocal(policy: AutomationPolicy | null, now: string, resourceType = '通用资源'): boolean {
+export function canAnalyzeLocal(policy: AutomationPolicy | null, now: string, resourceType = '通用资源', siteKey?: string): boolean {
     return policy !== null && policy.actions.analyzeLocal === 'allow'
-        && policyReason(policy, 'analyzeLocal', now, resourceType) === null;
+        && policyReason(policy, 'analyzeLocal', now, resourceType, siteKey) === null;
 }
 
 function knownProvider(value: unknown): 'baidu' | 'quark' | null {
@@ -187,7 +195,10 @@ export function buildSnapshot(
 ): ShadowSnapshot {
     if (!(RESOURCE_TYPES as readonly string[]).includes(input.resourceType)) return { analyzed: false, reason: 'OUT_OF_SCOPE' };
     const resourceType = input.resourceType as ResourceType;
-    if (!canAnalyzeLocal(policy, now, resourceType)) {
+    if (policy && input.siteKey !== undefined && policy.scope.siteKey !== input.siteKey) {
+        return { analyzed: false, reason: 'OUT_OF_SCOPE' };
+    }
+    if (!canAnalyzeLocal(policy, now, resourceType, input.siteKey)) {
         const reason = policy === null ? 'POLICY_MISSING' : policyReason(policy, 'analyzeLocal', now, resourceType) || 'ACTION_DENIED';
         return { analyzed: false, reason };
     }
@@ -209,11 +220,18 @@ function emptyResults(): ShadowResult['actionResults'] {
     return Object.fromEntries(AUTOMATION_ACTIONS.map(action => [action, { decision: 'not_applicable', reasons: [] }])) as unknown as ShadowResult['actionResults'];
 }
 
-export function evaluateShadow(policy: AutomationPolicy | null, now: string, snapshot: ShadowSnapshot): ShadowResult {
+export function evaluateShadow(policy: AutomationPolicy | null, now: string, snapshot: ShadowSnapshot, siteKey?: string): ShadowResult {
     const actionResults = emptyResults();
     if (!policy) {
         actionResults.analyzeLocal = { decision: 'review', reasons: ['POLICY_MISSING'] };
         return { summary: 'needs_review', actionResults, evidence: [] };
+    }
+    if (siteKey !== undefined && policy.scope.siteKey !== siteKey) {
+        actionResults.analyzeLocal = { decision: 'deny', reasons: ['OUT_OF_SCOPE'] };
+        return {
+            summary: 'blocked', actionResults,
+            evidence: [{ field: 'analysis', value: 'withheld' }],
+        };
     }
     if (!snapshot.analyzed) {
         const reason = REASON_CODES.includes(snapshot.reason as ShadowReasonCode)
@@ -225,7 +243,7 @@ export function evaluateShadow(policy: AutomationPolicy | null, now: string, sna
             evidence: [{ field: 'analysis', value: 'withheld' }],
         };
     }
-    const analyzeReason = policyReason(policy, 'analyzeLocal', now, snapshot.resourceType);
+    const analyzeReason = policyReason(policy, 'analyzeLocal', now, snapshot.resourceType, siteKey);
     if (analyzeReason) {
         const decision: ActionDecision = analyzeReason === 'ACTION_DENIED' || analyzeReason === 'OUT_OF_SCOPE' ? 'deny' : 'review';
         actionResults.analyzeLocal = { decision, reasons: [analyzeReason] };
@@ -239,7 +257,7 @@ export function evaluateShadow(policy: AutomationPolicy | null, now: string, sna
         };
     }
     actionResults.analyzeLocal = { decision: 'allow', reasons: [] };
-    const copyReason = policyReason(policy, 'copy', now, snapshot.resourceType);
+    const copyReason = policyReason(policy, 'copy', now, snapshot.resourceType, siteKey);
     if (copyReason) {
         const decision: ActionDecision = copyReason === 'ACTION_DENIED' || copyReason === 'OUT_OF_SCOPE' ? 'deny' : 'review';
         actionResults.copy = { decision, reasons: [copyReason] };

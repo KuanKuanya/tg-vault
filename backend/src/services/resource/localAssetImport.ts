@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { pool } from '../../db/index.js';
 import { transaction } from '../../db/transaction.js';
 import { fingerprintFile, type IndexedFile, localFileSize, LocalAssetImportError } from './localAssetImportFile.js';
+import { attachAssetSetToEdition, resolveEditionForCandidate } from './masterReadService.js';
 import { buildManifest, type ManifestEntry, normalizeRelativePath } from './manifestService.js';
 
 export { LocalAssetImportError, readLocalFile } from './localAssetImportFile.js';
@@ -127,8 +128,23 @@ async function saveBatch(client: PoolClient, input: BatchInput, batch: PreparedB
         FROM resource_assets WHERE asset_set_id = $1 ORDER BY file_id`, [assetSetId]);
     if (files.length !== entries.length || files.some((file, index) =>
         file.fileId !== entries[index].fileId || file.relativePath !== entries[index].relativePath)) throw existingAssetSet();
+    // 资产归属：候选绑定到发行版本后，资产集挂到该发行版本并推进资产指针。
+    const ownership = await resolveEditionForCandidate(client, candidateId);
+    if (ownership) {
+        await attachAssetSetToEdition(client, { assetSetId, editionId: ownership.editionId, kind: 'ORIGINAL' });
+    }
     signal.throwIfAborted();
-    return { candidateId, assetSetId, kind: 'ORIGINAL', status: 'READY', version, contentFingerprint, idempotent: !!existing, files };
+    return {
+        candidateId,
+        assetSetId,
+        kind: 'ORIGINAL',
+        status: 'READY',
+        version,
+        contentFingerprint,
+        idempotent: !!existing,
+        files,
+        editionId: ownership?.editionId ?? null,
+    };
 }
 
 export async function importLocalAssetBatch(input: unknown, database: Pool = pool, options: ImportOptions = {}) {

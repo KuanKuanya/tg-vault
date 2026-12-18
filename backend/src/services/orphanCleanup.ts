@@ -5,13 +5,21 @@
  */
 
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { query } from '../db/index.js';
+import { pool, query } from '../db/index.js';
 import { getRelativeStoragePath, safeUnlink } from '../utils/localPath.js';
 import { formatBytes } from '../utils/fileMetadata.js';
 import { getSetting } from '../utils/settings.js';
 import { cleanupPreviewOrphans } from '../utils/previewMaintenance.js';
 import { isTemporaryUploadFileActive } from '../utils/temporaryUploadFiles.js';
+import {
+    DEFAULT_VOLUME_KEY,
+    hasReference,
+    planOrphanScan,
+    releaseOrphanFiles,
+} from './resource/storageGovernanceService.js';
 
 const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './data/uploads');
 const ORPHAN_MIN_AGE_MS = Math.max(60_000, parseInt(process.env.ORPHAN_CLEANUP_MIN_AGE_MS || '600000', 10) || 600_000);
@@ -45,9 +53,62 @@ export async function applyPersistedOrphanCleanupSetting(): Promise<boolean> {
 
 export interface CleanupStats {
     deletedCount: number;
+    /** 因仍有引用或无法证明无引用而跳过的文件数（不静默丢弃）。 */
+    skippedCount: number;
     freedBytes: number;
     freedSpace: string;
     deletedFiles: string[];
+}
+
+/** 待判定的孤儿候选（真实路径只在本进程内使用，不入库、不进日志）。 */
+interface OrphanCandidate {
+    absolutePath: string;
+    relativePath: string;
+    sizeBytes: number;
+}
+
+/** 受限引用解析结果：只用 `file:<id>` 或 `sha256:<64hex>` 表达文件。 */
+interface RestrictedRef {
+    pathRef: string;
+    contentDigest: string | null;
+}
+
+/** 内容摘要：用于把文件表达成受限引用（不泄露真实路径）。 */
+async function digestFile(absolutePath: string): Promise<string | null> {
+    try {
+        const hash = createHash('sha256');
+        const stream = createReadStream(absolutePath);
+        for await (const chunk of stream) hash.update(chunk as Buffer);
+        return hash.digest('hex');
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 把磁盘文件解析成受限引用。
+ *
+ * 优先用 `files` 表里的真实主键（`file:<id>`），这样引用判定才有意义；
+ * 查不到主键时退回内容摘要（`sha256:<64hex>`）；两者都拿不到就返回 null——
+ * 无法用受限引用表达的文件不参与判定，也绝不写进治理表（总方案 §12.1）。
+ */
+async function resolveRestrictedRef(candidate: OrphanCandidate): Promise<RestrictedRef | null> {
+    const segments = candidate.relativePath.split('/');
+    const storedName = segments[segments.length - 1];
+    const folder = segments.slice(0, -1).join('/');
+    const absolute = path.resolve(UPLOAD_DIR, candidate.relativePath);
+    const indexed = await query(
+        `SELECT id::text AS id FROM files
+         WHERE (stored_name = $1 AND COALESCE(folder, '') = $2) OR path = $3 OR path = $4
+         LIMIT 1`,
+        [storedName, folder, absolute, candidate.relativePath],
+    );
+    const fileId = indexed.rows[0]?.id ? String(indexed.rows[0].id) : null;
+    if (fileId) return { pathRef: `file:${fileId}`, contentDigest: null };
+
+    const digest = await digestFile(candidate.absolutePath);
+    if (!digest) return null;
+    return { pathRef: `sha256:${digest}`, contentDigest: digest };
 }
 
 async function yieldToEventLoop(): Promise<void> {
@@ -132,7 +193,7 @@ async function removeEmptyDirectories(dirPath: string, reservedDirs: string[] = 
 }
 
 async function runCleanup(): Promise<CleanupStats> {
-    const stats: CleanupStats = { deletedCount: 0, freedBytes: 0, freedSpace: '0 B', deletedFiles: [] };
+    const stats: CleanupStats = { deletedCount: 0, skippedCount: 0, freedBytes: 0, freedSpace: '0 B', deletedFiles: [] };
     console.log('🧹 开始扫描孤儿文件...');
 
     const dbResult = await query(`
@@ -156,21 +217,80 @@ async function runCleanup(): Promise<CleanupStats> {
 
     let scannedCount = 0;
     const now = Date.now();
+    const candidates: OrphanCandidate[] = [];
     for await (const file of walkFiles(UPLOAD_DIR)) {
         scannedCount += 1;
         const relativePath = getRelativeStoragePath(UPLOAD_DIR, file.path);
         if (!relativePath || dbFileSet.has(relativePath) || now - file.mtimeMs < ORPHAN_MIN_AGE_MS || isTemporaryUploadFileActive(file.path)) continue;
-        try {
-            await safeUnlink(file.path, UPLOAD_DIR);
-            stats.deletedCount += 1;
-            stats.freedBytes += file.size;
-            stats.deletedFiles.push(relativePath);
-            console.log(`🧹 删除孤儿文件: ${file.path} (${formatBytes(file.size)})`);
-        } catch (error) {
-            console.error(`🧹 删除文件失败: ${file.path}`, error);
-        }
+        candidates.push({ absolutePath: file.path, relativePath, sizeBytes: file.size });
     }
     console.log(`🧹 磁盘上文件数: ${scannedCount}`);
+
+    // 删除前引用判定：仍有引用的文件一律跳过删除，并计入跳过统计（总方案 §10.6、§16.2）。
+    const orphans: Array<RestrictedRef & { absolutePath: string; relativePath: string; sizeBytes: number }> = [];
+    for (const candidate of candidates) {
+        const restricted = await resolveRestrictedRef(candidate);
+        if (!restricted) {
+            stats.skippedCount += 1;
+            console.warn('🧹 跳过无法表达为受限引用的文件');
+            continue;
+        }
+        let referenced = false;
+        try {
+            referenced = await hasReference(pool, restricted.pathRef);
+        } catch (error) {
+            // 无法证明没有引用就不删：判断失败按「有引用」处理。
+            stats.skippedCount += 1;
+            console.error('🧹 引用判定失败，跳过删除:', restricted.pathRef, error);
+            continue;
+        }
+        if (referenced) {
+            stats.skippedCount += 1;
+            console.log(`🧹 跳过仍被引用的文件: ${restricted.pathRef}`);
+            continue;
+        }
+        orphans.push({ ...restricted, absolutePath: candidate.absolutePath, relativePath: candidate.relativePath, sizeBytes: candidate.sizeBytes });
+    }
+
+    // 扫描结果落库：先出 dry-run 报告，实际删除由本调用方执行，随后登记释放（服务层不删文件）。
+    let scanId: string | null = null;
+    if (orphans.length) {
+        try {
+            const scan = await planOrphanScan({
+                volumeKey: DEFAULT_VOLUME_KEY,
+                files: orphans.map(item => ({
+                    pathRef: item.pathRef,
+                    sizeBytes: item.sizeBytes,
+                    contentDigest: item.contentDigest,
+                })),
+            }, pool);
+            scanId = scan.id;
+        } catch (error) {
+            console.error('🧹 孤立文件扫描落库失败:', error);
+        }
+    }
+
+    const releasedRefs: string[] = [];
+    for (const orphan of orphans) {
+        try {
+            await safeUnlink(orphan.absolutePath, UPLOAD_DIR);
+            stats.deletedCount += 1;
+            stats.freedBytes += orphan.sizeBytes;
+            stats.deletedFiles.push(orphan.relativePath);
+            releasedRefs.push(orphan.pathRef);
+            console.log(`🧹 删除孤儿文件: ${orphan.pathRef} (${formatBytes(orphan.sizeBytes)})`);
+        } catch (error) {
+            console.error(`🧹 删除文件失败: ${orphan.pathRef}`, error);
+        }
+    }
+
+    if (scanId && releasedRefs.length) {
+        try {
+            await releaseOrphanFiles(scanId, releasedRefs, pool);
+        } catch (error) {
+            console.error('🧹 孤立文件释放登记失败:', error);
+        }
+    }
 
     await removeEmptyDirectories(UPLOAD_DIR);
     const previews = await cleanupPreviewOrphans(
@@ -190,8 +310,8 @@ async function runCleanup(): Promise<CleanupStats> {
     stats.deletedFiles.push(...previews.deletedFiles);
     stats.freedSpace = formatBytes(stats.freedBytes);
     console.log(stats.deletedCount > 0
-        ? `🧹 清理完成: 删除 ${stats.deletedCount} 个孤儿文件，释放 ${stats.freedSpace}`
-        : '🧹 扫描完成: 没有发现孤儿文件');
+        ? `🧹 清理完成: 删除 ${stats.deletedCount} 个孤儿文件，跳过 ${stats.skippedCount} 个，释放 ${stats.freedSpace}`
+        : `🧹 扫描完成: 没有发现孤儿文件（跳过 ${stats.skippedCount} 个）`);
     return stats;
 }
 

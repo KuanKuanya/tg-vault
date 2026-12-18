@@ -7,6 +7,7 @@ interface HaloImportOptions {
     readPlatformToken?: () => string;
     timeoutMs?: number;
     allowLoopbackHttp?: boolean;
+    autoArticle?: boolean;
 }
 
 class HaloImportError extends Error {
@@ -16,18 +17,24 @@ class HaloImportError extends Error {
     }
 }
 
+const LOCAL_HTTP_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost', 'host.docker.internal']);
+
 function importEndpoint(options: HaloImportOptions): URL {
     const invalid = new HaloImportError('HALO_INVALID_CONFIGURATION');
     if (!URL.canParse(options.origin) || typeof options.readToken !== 'function'
         || (options.readPlatformToken !== undefined && typeof options.readPlatformToken !== 'function')) throw invalid;
     const url = new URL(options.origin);
     const localHttp = options.allowLoopbackHttp === true && url.protocol === 'http:'
-        && ['127.0.0.1', '[::1]'].includes(url.hostname);
+        && LOCAL_HTTP_HOSTS.has(url.hostname);
     if ((!localHttp && url.protocol !== 'https:') || url.href !== `${url.origin}/`) throw invalid;
     return new URL('/apis/api.resource.halo.run/v1alpha1/resources/import', url);
 }
 
-function importBody(payload: HaloPublishPayload, localTest: boolean) {
+function sha256(value: string) {
+    return createHash('sha256').update(value).digest('hex');
+}
+
+function importBody(payload: HaloPublishPayload, localTest: boolean, postName?: string) {
     const invalid = new HaloImportError('HALO_INVALID_PAYLOAD');
     const { externalKey, resource } = payload;
     if (!externalKey.trim() || !resource.title.trim() || !payload.sources.length) throw invalid;
@@ -54,23 +61,27 @@ function importBody(payload: HaloPublishPayload, localTest: boolean) {
         externalKey,
         title: resource.title,
         description: resource.description,
+        resourceType: resource.resourceType,
+        category: resource.category,
+        tags: resource.tags,
         cover: resource.coverUrl,
+        ...(postName ? { postName } : {}),
         accessPolicy: 'LOGIN_REQUIRED',
         enabled: true,
         sources,
     });
 }
 
-function statusError(status: number) {
+function statusError(status: number, fallbackCode = 'HALO_IMPORT_REJECTED') {
     if (status === 401 || status === 403) return new HaloImportError('HALO_AUTH_FAILED');
     if (status === 409) return new HaloImportError('HALO_IDEMPOTENCY_CONFLICT');
     if (status === 429) return new HaloImportError('HALO_RATE_LIMITED', true);
     if (status === 408 || status >= 500) return new HaloImportError('HALO_UNAVAILABLE', true);
     if (status >= 300 && status < 400) return new HaloImportError('HALO_REDIRECT_REFUSED');
-    return new HaloImportError('HALO_IMPORT_REJECTED');
+    return new HaloImportError(fallbackCode);
 }
 
-async function readImportResult(response: Response, externalKey: string) {
+async function readBoundedJson(response: Response, limit = 65_536): Promise<unknown> {
     const invalid = new HaloImportError('HALO_INVALID_RESPONSE');
     if (!response.body || !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) throw invalid;
     const reader = response.body.getReader();
@@ -81,16 +92,19 @@ async function readImportResult(response: Response, externalKey: string) {
             const { value, done } = await reader.read();
             if (done) break;
             size += value.length;
-            if (size > 16_384) throw invalid;
+            if (size > limit) throw invalid;
             chunks.push(value);
         }
     } finally {
         reader.releaseLock();
     }
-    let result;
-    try { result = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
     catch { throw invalid; }
-    const resourceName = `resource-import-external-${createHash('sha256').update(externalKey).digest('hex')}`;
+}
+
+async function readImportResult(response: Response, resourceName: string) {
+    const invalid = new HaloImportError('HALO_INVALID_RESPONSE');
+    const result = await readBoundedJson(response, 16_384) as { name?: unknown; syncResult?: unknown; idempotent?: unknown } | null;
     if (result?.name !== resourceName || result.syncResult !== (response.status === 201 ? 'CREATED' : 'UPDATED')
         || typeof result.idempotent !== 'boolean') throw invalid;
     return { resourceName };
@@ -98,14 +112,87 @@ async function readImportResult(response: Response, externalKey: string) {
 
 export function createHaloImportPublisher(options: HaloImportOptions): HaloPublisher {
     const endpoint = importEndpoint(options);
-    const { readToken, readPlatformToken, timeoutMs = 10_000 } = options;
+    const { readToken, readPlatformToken, timeoutMs = 10_000, autoArticle = false } = options;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) {
         throw new HaloImportError('HALO_INVALID_CONFIGURATION');
     }
+    if (autoArticle && typeof readPlatformToken !== 'function') throw new HaloImportError('HALO_INVALID_CONFIGURATION');
+
+    async function haloFetch(path: string, init: RequestInit): Promise<Response> {
+        const signal = AbortSignal.timeout(timeoutMs);
+        try {
+            return await fetch(new URL(path, endpoint), { ...init, redirect: 'manual', signal });
+        } catch {
+            throw new HaloImportError(signal.aborted ? 'HALO_TIMEOUT' : 'HALO_TRANSPORT_ERROR', true);
+        }
+    }
+
+    async function ensureArticle(platformToken: string, payload: HaloPublishPayload, resourceName: string) {
+        const articleName = `resource-article-${sha256(payload.externalKey)}`;
+        const auth = { Accept: 'application/json', Authorization: `Bearer ${platformToken}` };
+        const existing = await haloFetch(`/apis/content.halo.run/v1alpha1/posts/${articleName}`, { method: 'GET', headers: auth });
+        if (existing.status === 200) {
+            const post = await readBoundedJson(existing) as { metadata?: { labels?: Record<string, unknown> } } | null;
+            const labels = post?.metadata?.labels ?? {};
+            const published = labels['content.halo.run/published'] === 'true'
+                || labels['content.halo.run/scheduling-publish'] === 'true';
+            return { articleName, needsPublish: !published };
+        }
+        await existing.body?.cancel().catch(() => undefined);
+        if (existing.status !== 404) throw statusError(existing.status, 'HALO_ARTICLE_FAILED');
+        const content = `<resource-download resource="${resourceName}"></resource-download>`;
+        const post = {
+            apiVersion: 'content.halo.run/v1alpha1',
+            kind: 'Post',
+            metadata: { name: articleName },
+            spec: {
+                allowComment: true,
+                categories: [],
+                cover: payload.resource.coverUrl ?? '',
+                deleted: false,
+                excerpt: { autoGenerate: true, raw: '' },
+                htmlMetas: [],
+                pinned: false,
+                priority: 0,
+                publish: false,
+                slug: `resource-${sha256(payload.externalKey).slice(0, 24)}`,
+                tags: [],
+                template: '',
+                title: payload.resource.title,
+                visible: 'PUBLIC',
+            },
+        };
+        const created = await haloFetch('/apis/api.console.halo.run/v1alpha1/posts', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ post, content: { raw: content, content, rawType: 'HTML' } }),
+        });
+        if (created.status !== 200 && created.status !== 201) {
+            await created.body?.cancel().catch(() => undefined);
+            throw statusError(created.status, 'HALO_ARTICLE_REJECTED');
+        }
+        const createdPost = await readBoundedJson(created) as { metadata?: { name?: unknown } } | null;
+        if (createdPost?.metadata?.name !== articleName) throw new HaloImportError('HALO_INVALID_RESPONSE');
+        return { articleName, needsPublish: true };
+    }
+
+    async function publishArticle(platformToken: string, articleName: string) {
+        const response = await haloFetch(`/apis/api.console.halo.run/v1alpha1/posts/${articleName}/publish`, {
+            method: 'PUT',
+            headers: { Accept: 'application/json', Authorization: `Bearer ${platformToken}` },
+        });
+        if (response.status < 200 || response.status >= 300) {
+            await response.body?.cancel().catch(() => undefined);
+            throw statusError(response.status, 'HALO_ARTICLE_FAILED');
+        }
+        await response.body?.cancel().catch(() => undefined);
+    }
+
     return {
         async publish(payload, idempotencyKey) {
             if (!/^[\x21-\x7e]{1,500}$/.test(idempotencyKey)) throw new HaloImportError('HALO_INVALID_KEY');
-            const body = importBody(payload, endpoint.protocol === 'http:');
+            const localTest = endpoint.protocol === 'http:';
+            importBody(payload, localTest);
             let token: string;
             let platformToken: string | undefined;
             try {
@@ -117,6 +204,13 @@ export function createHaloImportPublisher(options: HaloImportOptions): HaloPubli
             if (readPlatformToken && (typeof platformToken !== 'string' || !/^[\x21-\x7e]+$/.test(platformToken) || platformToken === token)) {
                 throw new HaloImportError('HALO_INVALID_CONFIGURATION');
             }
+            const resourceName = `resource-import-external-${sha256(payload.externalKey)}`;
+            let article: { articleName: string; needsPublish: boolean } | null = null;
+            if (autoArticle) {
+                if (!platformToken) throw new HaloImportError('HALO_INVALID_CONFIGURATION');
+                article = await ensureArticle(platformToken, payload, resourceName);
+            }
+            const body = importBody(payload, localTest, article?.articleName);
             const signal = AbortSignal.timeout(timeoutMs);
             let response: Response | undefined;
             try {
@@ -129,7 +223,9 @@ export function createHaloImportPublisher(options: HaloImportOptions): HaloPubli
                     },
                 });
                 if (response.status !== 200 && response.status !== 201) throw statusError(response.status);
-                return await readImportResult(response, payload.externalKey);
+                const result = await readImportResult(response, resourceName);
+                if (article?.needsPublish && platformToken) await publishArticle(platformToken, article.articleName);
+                return article ? { resourceName: result.resourceName, articleName: article.articleName } : result;
             } catch (error) {
                 if (error instanceof HaloImportError) throw error;
                 throw new HaloImportError(signal.aborted ? 'HALO_TIMEOUT' : 'HALO_TRANSPORT_ERROR', true);
