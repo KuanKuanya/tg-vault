@@ -12,6 +12,7 @@ import {
 import { findEffectiveFreezes, resolveCandidateFreezeScopes } from './freezeGate.js';
 import { transitionTarget, type DistributionTarget } from './distributionStateMachine.js';
 import {
+    assertRouteAllowsWrite,
     computeEffectKey,
     confirmOperation,
     DistributionExecutionError,
@@ -253,9 +254,25 @@ async function recordAccountWriteBlocked(database: Pool, targetId: string, gate:
 }
 
 /**
+ * 按分发目标读取候选标识：冻结范围解析（候选 + 主档 + 版本）以候选为入口。
+ *
+ * 目标不存在或没有候选时返回 null——没有候选就没有冻结范围可查，不当成被冻结。
+ */
+async function readCandidateIdByTarget(database: Pool, targetId: string): Promise<string | null> {
+    const result = await database.query<{ candidate_id: string | null }>(
+        `SELECT plan.candidate_id
+           FROM resource_distribution_targets target
+           JOIN resource_distribution_plans plan ON plan.id = target.plan_id
+          WHERE target.id = $1`, [targetId]);
+    const candidateId = result.rows[0]?.candidate_id;
+    return candidateId ? String(candidateId) : null;
+}
+
+/**
  * 领取之后立刻预留卷空间（总方案 §10.6「任务预留」）。
  *
- * - 幂等键 `distribution:<目标 id>:<执行代数>`：同一次执行重复调用不会重复占用空间；
+ * - 幂等键 `distribution:<目标 id>`：**不含执行代数**——同一目标的反复调度只占一次空间，
+ *   冻结任务被反复领取也不会让有效预留单调增长（P1-01）；
  * - 单任务预留额度是策略下限：估算不足时把差额计入最坏输出，保证预留不低于配置额度；
  * - 预留失败不发起远端写入，由调用方撤销领取。
  */
@@ -271,7 +288,7 @@ async function reserveDistributionStorage(database: Pool, work: Claim): Promise<
             ownerId: work.id,
             estimatedInputBytes,
             estimatedOutputBytes,
-            idempotencyKey: `distribution:${work.id}:${work.generation}`,
+            idempotencyKey: `distribution:${work.id}`,
         }, database);
         return { ok: true, id: reservation.id };
     } catch (error) {
@@ -781,6 +798,16 @@ export async function processDistributionStep(database: Pool, targetId: string, 
         await recordAccountWriteBlocked(database, targetId, gate);
         return 'idle' as const;
     }
+    // P1-01：冻结闸门前置到领取与预留**之前**。
+    // 冻结任务被反复调度时不得先占住卷空间再放弃——否则有效预留会单调增长。
+    const targetCandidate = await readCandidateIdByTarget(database, targetId);
+    if (targetCandidate) {
+        const frozenBeforeClaim = await findEffectiveFreezes(database, await resolveCandidateFreezeScopes(database, targetCandidate));
+        if (frozenBeforeClaim.length) {
+            await recordWriteBlocked(database, targetId, 'FROZEN_BLOCKED');
+            return 'idle' as const;
+        }
+    }
     const work = await claim(database, targetId, provider);
     if (!work) return 'idle' as const;
     const reservation = await reserveDistributionStorage(database, work);
@@ -793,6 +820,9 @@ export async function processDistributionStep(database: Pool, targetId: string, 
     // 远端写入前再核一次，保证「新增写入为零」。
     const preflight = await readDistributionAccountGateByTarget(database, targetId);
     if (preflight && !preflight.writable) {
+        // P1-01：阻断分支必须归还预留，否则反复调度会把卷空间吃光。
+        await releaseReservation(reservation.id, database, { reason: 'account_not_writable' })
+            .catch(() => undefined);
         await releaseClaimedWork(database, work, preflight.code ?? 'ACCOUNT_DISABLED');
         await recordAccountWriteBlocked(database, targetId, preflight);
         return 'idle' as const;
@@ -800,6 +830,9 @@ export async function processDistributionStep(database: Pool, targetId: string, 
     // P0-02 冻结闸门：冻结的内容不得继续分发写入（已排队的目标同样阻断）。
     const frozen = await findEffectiveFreezes(database, await resolveCandidateFreezeScopes(database, work.candidate_id));
     if (frozen.length) {
+        // P1-01：同上，冻结分支归还预留。
+        await releaseReservation(reservation.id, database, { reason: 'frozen_blocked' })
+            .catch(() => undefined);
         await releaseClaimedWork(database, work, 'FROZEN_BLOCKED');
         await recordWriteBlocked(database, targetId, 'FROZEN_BLOCKED');
         return 'idle' as const;

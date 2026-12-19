@@ -361,6 +361,11 @@ export function decideRevisionOutcome(input: RevisionDecisionInput): RevisionDec
     const currentDigest = optionalText(input.currentObservationDigest, '当前观察摘要', 200);
 
     if (!currentDigest) {
+        // P1-04：无可比顺序（历史补采）时，首次观察同样只留历史：
+        // 不提升消息头、不排实时解析任务，避免历史补采改动正常采集的实时状态。
+        if (input.requireComparableOrder) {
+            return { outcome: 'historical_only', reasonCode: 'SOURCE_ORDER_UNAVAILABLE', shouldEnqueueParse: false };
+        }
         return { outcome: 'new_revision', reasonCode: 'FIRST_OBSERVATION', shouldEnqueueParse: origin !== 'legacy_baseline' };
     }
     if (digest === currentDigest) {

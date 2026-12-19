@@ -19,6 +19,8 @@ import { AI_TASK_JSON_SCHEMAS } from './aiSchemas.js';
  * - 健康检查返回可达性、模型列表与配置模型是否存在；
  * - 结构化生成使用 stream=false 并优先传 JSON Schema；
  * - 服务端不支持对象 format 时回退 format:"json" 且能力探测被缓存；
+ * - 默认关闭思维链（think:false）；服务端不接受该字段时回退为不传且能力被缓存；
+ * - 空正文与被长度上限截断的输出分别给出 AI_OUTPUT_EMPTY / AI_OUTPUT_TRUNCATED；
  * - **请求体里绝不出现 URL、提取码、@用户名与联系方式**；
  * - 可重试与不可重试错误分类正确。
  */
@@ -36,6 +38,8 @@ class FakeOllama {
     readonly requests: CapturedRequest[] = [];
     /** 是否支持对象 format。 */
     supportsSchema = true;
+    /** 是否接受 think 字段。 */
+    supportsThink = true;
     /** 强制返回的状态码。 */
     forcedStatus: number | null = null;
     /** 强制返回的响应体。 */
@@ -44,6 +48,10 @@ class FakeOllama {
     delayMs = 0;
     /** 聊天响应内容。 */
     chatContent = '{"ok":true}';
+    /** done_reason（'length' 表示被长度上限截断）。 */
+    doneReason: string | null = null;
+    /** 思维链内容（非空即表示只产出了思维链）。 */
+    thinkingContent = '';
 
     constructor() {
         this.server = createServer((req, res) => { void this.handle(req, res); });
@@ -93,14 +101,24 @@ class FakeOllama {
                 res.end('{"error":"format object not supported"}');
                 return;
             }
+            if (!this.supportsThink && body.think !== undefined) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end('{"error":"invalid field: think"}');
+                return;
+            }
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
                 model: body.model,
-                message: { role: 'assistant', content: this.chatContent },
+                message: {
+                    role: 'assistant',
+                    content: this.chatContent,
+                    ...(this.thinkingContent ? { thinking: this.thinkingContent } : {}),
+                },
                 prompt_eval_count: 42,
                 eval_count: 17,
                 total_duration: 1_500_000_000,
                 done: true,
+                ...(this.doneReason ? { done_reason: this.doneReason } : {}),
             }));
             return;
         }
@@ -239,9 +257,82 @@ test('M5 Ollama：请求体只包含白名单字段，不暴露工具调用', as
         task: 'enrich',
     });
     const body = fake.requests.at(-1)!.body as Record<string, unknown>;
-    assert.deepEqual(Object.keys(body).sort(), ['format', 'keep_alive', 'messages', 'model', 'options', 'stream']);
+    assert.deepEqual(Object.keys(body).sort(), ['format', 'keep_alive', 'messages', 'model', 'options', 'stream', 'think']);
     assert.ok(!('tools' in body));
     assert.ok(!('functions' in body));
+});
+
+test('M5 Ollama：默认关闭思维链（think:false），避免思维链吃光 num_predict 预算', async () => {
+    resetAiFormatCapabilityCache();
+    fake.requests.length = 0;
+    fake.supportsThink = true;
+    await callOllamaChat({
+        baseUrl, model: 'qwen3.5:9b', messages: [{ role: 'user', content: 'hi' }],
+        schema: AI_TASK_JSON_SCHEMAS.enrich, timeoutMs: 5000, temperature: 0.1, maxOutputTokens: 1200, task: 'enrich',
+    });
+    assert.equal((fake.requests.at(-1)!.body as Record<string, unknown>).think, false);
+});
+
+test('M5 Ollama：服务端不接受 think 字段时回退为不传该字段且能力被缓存', async () => {
+    resetAiFormatCapabilityCache();
+    fake.requests.length = 0;
+    fake.supportsThink = false;
+    const first = await callOllamaChat({
+        baseUrl, model: 'no-think-model', messages: [{ role: 'user', content: 'hi' }],
+        schema: AI_TASK_JSON_SCHEMAS.enrich, timeoutMs: 5000, temperature: 0.1, maxOutputTokens: 1200, task: 'enrich',
+    });
+    assert.equal(first.content, '{"ok":true}');
+    assert.equal(fake.requests.length, 2);
+    assert.equal((fake.requests[0].body as Record<string, unknown>).think, false);
+    assert.equal('think' in (fake.requests[1].body as Record<string, unknown>), false);
+
+    fake.requests.length = 0;
+    const second = await callOllamaChat({
+        baseUrl, model: 'no-think-model', messages: [{ role: 'user', content: 'hi' }],
+        schema: AI_TASK_JSON_SCHEMAS.enrich, timeoutMs: 5000, temperature: 0.1, maxOutputTokens: 1200, task: 'enrich',
+    });
+    assert.equal(second.content, '{"ok":true}');
+    // 能力探测结果被缓存：第二次只发一次请求且不再带 think。
+    assert.equal(fake.requests.length, 1);
+    assert.equal('think' in (fake.requests[0].body as Record<string, unknown>), false);
+    resetAiFormatCapabilityCache();
+    fake.supportsThink = true;
+});
+
+test('M5 Ollama：空正文给出 AI_OUTPUT_EMPTY，不得伪装成「非法 JSON」', async () => {
+    resetAiFormatCapabilityCache();
+    fake.requests.length = 0;
+    fake.chatContent = '';
+    fake.thinkingContent = '先想一想……';
+    let captured: unknown;
+    try {
+        await callOllamaChat({
+            baseUrl, model: 'qwen3.5:9b', messages: [{ role: 'user', content: 'hi' }],
+            schema: AI_TASK_JSON_SCHEMAS.enrich, timeoutMs: 5000, temperature: 0.1, maxOutputTokens: 1200, task: 'enrich',
+        });
+    } catch (error) { captured = error; }
+    assert.ok(captured instanceof AiProviderError);
+    assert.equal((captured as AiProviderError).code, 'AI_OUTPUT_EMPTY');
+    assert.equal((captured as AiProviderError).retryable, true);
+    fake.chatContent = '{"ok":true}';
+    fake.thinkingContent = '';
+});
+
+test('M5 Ollama：输出被长度上限截断时给出 AI_OUTPUT_TRUNCATED', async () => {
+    resetAiFormatCapabilityCache();
+    fake.requests.length = 0;
+    fake.doneReason = 'length';
+    let captured: unknown;
+    try {
+        await callOllamaChat({
+            baseUrl, model: 'qwen3.5:9b', messages: [{ role: 'user', content: 'hi' }],
+            schema: AI_TASK_JSON_SCHEMAS.enrich, timeoutMs: 5000, temperature: 0.1, maxOutputTokens: 100, task: 'enrich',
+        });
+    } catch (error) { captured = error; }
+    assert.ok(captured instanceof AiProviderError);
+    assert.equal((captured as AiProviderError).code, 'AI_OUTPUT_TRUNCATED');
+    assert.equal((captured as AiProviderError).retryable, true);
+    fake.doneReason = null;
 });
 
 test('M5 Ollama：超时是可重试错误', async () => {

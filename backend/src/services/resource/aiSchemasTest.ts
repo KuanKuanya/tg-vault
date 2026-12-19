@@ -72,6 +72,18 @@ test('M5 输出校验：证据行号必须存在且引用必须匹配输入行',
     assert.equal((error as AiValidationError).code, 'AI_EVIDENCE_MISMATCH');
 });
 
+test('M5 输出校验：证据引用容许行号前缀与全角标点，但仍必须落在原文行上', () => {
+    // 模型常把提示词里的「L1: 」行号标签和全角冒号一起抄进 quote：
+    // 这属于呈现方式差异，不应把本来有依据的结论判成编造。
+    assert.equal(isEvidenceValid({ line: 1, quote: 'L1: 长安十二时辰' }, input), true);
+    assert.equal(isEvidenceValid({ line: 1, quote: '长安十二时辰' }, input), true);
+    // 全角冒号折半角后仍应命中同一行。
+    assert.equal(isEvidenceValid({ line: 1, quote: '标题：长安十二时辰' }, input), true);
+    // 去掉前缀后仍不是该行内容 → 必须继续判失败。
+    assert.equal(isEvidenceValid({ line: 1, quote: 'L1: 完全不存在的内容' }, input), false);
+    assert.equal(isEvidenceValid({ line: 2, quote: 'L1: 长安十二时辰' }, input), false);
+});
+
 test('M5 输出校验：证据不足（无引用）同样整条拒绝', () => {
     const error = captureError(() => validateAiOutput('enrich', enrichOutput({
         title: { value: '长安十二时辰', confidence: 0.9, evidence: [] },

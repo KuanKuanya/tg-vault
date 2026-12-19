@@ -283,8 +283,12 @@ function clampScore(value: unknown): number | null {
 /**
  * 把模型结论写回分析记录（state='succeeded'）。
  *
- * 只允许把 `pending` 的记录推进为 `succeeded`（幂等 + 防止覆盖已被采纳的结论）。
- * 返回 false 表示记录不在 pending 状态（已被其它执行者处理）。
+ * 只允许把 `pending` 或 `failed` 的记录推进为 `succeeded`：
+ * - `failed` 也要允许——可重试失败后任务重试成功时必须能补写结论，
+ *   否则任务成功而分析仍失败，状态必然不一致（P1-03）；
+ * - `succeeded` 不允许被覆盖（已被采纳的结论不可改写）。
+ *
+ * 返回 false 表示记录已处于终态（已被其它执行者处理）。
  */
 export async function applyImageAnalysisOutput(
     db: ImageAnalysisDb,
@@ -325,7 +329,7 @@ export async function applyImageAnalysisOutput(
                 ad_score = $6,
                 watermark_flag = $7,
                 ocr_text = $8
-          WHERE id = $1::uuid AND state = 'pending'
+          WHERE id = $1::uuid AND state IN ('pending', 'failed')
           RETURNING id`,
         [
             analysisId,

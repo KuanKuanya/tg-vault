@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiActionError } from '../../services/apiActionError';
+import resourceApi from '../../services/resourceApi';
 import {
     aiApi,
     type AiBatchResult,
     type AiConfig,
     type AiHealthResult,
+    type AiSourceSetting,
     type AiTargetType,
     type AiTask,
 } from '../../services/resourceAiApi';
@@ -72,6 +74,16 @@ export function AiSettingsPanel() {
     const [batchBusy, setBatchBusy] = useState(false);
     const [batchResult, setBatchResult] = useState<AiBatchResult | null>(null);
 
+    /**
+     * P1-02 来源级 AI 开关。
+     *
+     * 来源级开关只能收紧：缺省视为未开启，没有配置就不产生任何外部请求。
+     * 此前后端没有写入口，来源级开关永远打不开——AI 链路在来源维度上恒为 409。
+     */
+    const [sourceSettings, setSourceSettings] = useState<Record<string, AiSourceSetting>>({});
+    const [sourceList, setSourceList] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+    const [sourceBusy, setSourceBusy] = useState<string | null>(null);
+
     /** 后端文案优先：命中已知错误码时用本地解释，并始终附带后端原文与错误码。 */
     const describeFailure = (cause: unknown, fallbackKey: string): string => {
         const code = cause instanceof ApiActionError ? cause.code : undefined;
@@ -113,8 +125,41 @@ export function AiSettingsPanel() {
             setError(describeFailure(cause, 'resourceReview.ai.settings.loadError'));
             setLoading(false);
         });
+        // 来源级开关与来源清单独立读取：失败不影响全局配置面板。
+        void Promise.allSettled([
+            aiApi.getSourceSettings(controller.signal),
+            resourceApi.listSources(controller.signal),
+        ]).then(([settings, sources]) => {
+            if (controller.signal.aborted) return;
+            if (settings.status === 'fulfilled') setSourceSettings(settings.value.settings);
+            if (sources.status === 'fulfilled') {
+                setSourceList(sources.value.map(source => ({ id: source.id, name: source.name, kind: source.kind })));
+            }
+        });
         return () => controller.abort();
     }, []);
+
+    /** P1-02：切换来源级 AI 开关（整体覆盖保存，服务端是唯一权威）。 */
+    const toggleSourceAi = (sourceId: string, next: boolean) => {
+        setError(null);
+        setNotice(null);
+        setSourceBusy(sourceId);
+        const current = sourceSettings[sourceId] ?? { enabled: false };
+        const nextSettings: Record<string, AiSourceSetting> = {
+            ...sourceSettings,
+            [sourceId]: { ...current, enabled: next },
+        };
+        void aiApi.updateSourceSettings(nextSettings).then(result => {
+            setSourceSettings(result.settings);
+            setNotice(t(next
+                ? 'resourceReview.ai.settings.sourceEnabled'
+                : 'resourceReview.ai.settings.sourceDisabled'));
+        }).catch(cause => {
+            setError(describeFailure(cause, 'resourceReview.ai.settings.failed'));
+        }).finally(() => {
+            setSourceBusy(null);
+        });
+    };
 
     const saveConfig = (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
@@ -275,6 +320,29 @@ export function AiSettingsPanel() {
                 <Button type="submit" disabled={busy}>{t('resourceReview.ai.settings.save')}</Button>
             </div>
         </form>}
+
+        <div className="op-section-heading">
+            <div>
+                <h3>{t('resourceReview.ai.settings.sourceTitle')}</h3>
+                <p>{t('resourceReview.ai.settings.sourceHint')}</p>
+            </div>
+        </div>
+        {sourceList.length === 0 ? <p className="op-help">{t('resourceReview.ai.settings.sourceEmpty')}</p>
+            : <ul className="op-compact-list">
+                {sourceList.map(source => <li key={source.id}>
+                    <strong>{source.name}</strong>
+                    <span className="op-cell-meta">{source.kind}</span>
+                    <label className="op-field">
+                        <span>
+                            <input type="checkbox"
+                                checked={sourceSettings[source.id]?.enabled === true}
+                                disabled={sourceBusy === source.id}
+                                onChange={event => toggleSourceAi(source.id, event.target.checked)} />
+                            {t('resourceReview.ai.settings.sourceEnable')}
+                        </span>
+                    </label>
+                </li>)}
+            </ul>}
 
         <div className="op-section-heading">
             <div>

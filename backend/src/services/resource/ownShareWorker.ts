@@ -12,6 +12,7 @@ import {
     type ShareCheckOutcome,
 } from './shareHealthService.js';
 import { assertNotFrozen, FreezeBlockedError, resolveCandidateFreezeScopes } from './freezeGate.js';
+import { readLegacyAccountWriteBlock, readSourceWriteBlock } from './writeGate.js';
 
 interface ShareRow {
     id: string;
@@ -136,8 +137,8 @@ export async function runNextCloudShare(pool: Pool, source: Drives | DriveAccoun
                 { result: 'UNKNOWN', retryable: true, failureClass: 'RETRYABLE', errorCode: 'account' });
             return;
         }
-        const { rows: [candidate] } = await client.query<{ title: string; status: string }>(
-            'SELECT title, status FROM resource_candidates WHERE id=$1', [claimed.candidate_id]);
+        const { rows: [candidate] } = await client.query<{ title: string; status: string; source_id: string | null }>(
+            'SELECT title, status, source_id FROM resource_candidates WHERE id=$1', [claimed.candidate_id]);
         if (!candidate || candidate.status !== 'approved') {
             await release('removed', 'candidate', 'Candidate is not approved');
             return;
@@ -152,6 +153,26 @@ export async function runNextCloudShare(pool: Pool, source: Drives | DriveAccoun
                 return;
             }
             throw error;
+        }
+        // P0-02：来源暂停闸门。来源被暂停（enabled = false）或 automation gate 为 paused 时，
+        // 已排队但尚未创建的分享同样不得发起远端写入。
+        if (candidate.source_id) {
+            const paused = await readSourceWriteBlock(client, candidate.source_id);
+            if (paused) {
+                await release('unverified', paused, 'Source is paused', 60_000,
+                    { result: 'UNKNOWN', retryable: true, failureClass: 'RETRYABLE', errorCode: paused });
+                return;
+            }
+        }
+        // P0-02：账号可写性闸门。自有分享的账号登记在 `system_settings['resource_cloud_account_*']`，
+        // 与 `storage_accounts` 是两套账号体系——在 `storage_accounts` 上暂停账号对旧路径同样生效。
+        const accountBlocked = await readLegacyAccountWriteBlock(client, {
+            provider: claimed.provider, label: claimed.account_label,
+        });
+        if (accountBlocked) {
+            await release('unverified', accountBlocked, 'Storage account cannot accept new writes', 60_000,
+                { result: 'UNKNOWN', retryable: true, failureClass: 'RETRYABLE', errorCode: accountBlocked });
+            return;
         }
         let share: OwnShare | null = claimed.share_url
             ? { provider: claimed.provider, url: claimed.share_url, shareId: claimed.share_id, extractionCode: claimed.extraction_code }

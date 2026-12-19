@@ -44,6 +44,8 @@ export class HaloSyncManager {
                         origin: config.origin,
                         allowLoopbackHttp: isLocalHaloOrigin(config.origin),
                         readToken: () => config.importToken,
+                        // Halo 的 `/apis/**` 受平台鉴权保护：只带服务凭据会被 302 到登录页。
+                        readPlatformToken: () => config.platformToken,
                     });
                 }
             } else {

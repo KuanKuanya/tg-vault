@@ -14,8 +14,14 @@ import type { AiInput } from './aiRedactionService.js';
  * 否则会被 aiProviderService 的请求体护栏判定为「请求体不干净」并阻断发送。
  */
 
-/** 提示词版本号。 */
-export const AI_PROMPT_VERSION = 'ai-prompt-v1';
+/**
+ * 提示词版本号。
+ *
+ * 变更提示词**必须**同步改版本号：推理缓存键（cacheKey）里包含该版本，
+ * 不改版本会让旧提示词的结论被当成新结论复用。
+ * v2：补充证据引用契约（quote 必须是行正文连续片段、不得带行号前缀）。
+ */
+export const AI_PROMPT_VERSION = 'ai-prompt-v2';
 
 /** 资料定界符。 */
 const MATERIAL_OPEN = '<material>';
@@ -30,6 +36,8 @@ const SYSTEM_PROMPT = [
     '无法从资料确认的事实一律置为 null 或写入 abstain，禁止编造年份、集数、清晰度、评分、目录或人物。',
     '不得识别或推断自然人身份，也不得输出身份证号、住址、出生日期、银行卡号等个人敏感属性。',
     '广告、NSFW、水印等标记只作为治理提示，不代表处置结论。',
+    '每个非空结论都要给出 evidence：line 填行号数字，quote 必须是该行正文的连续原文片段；'
+    + 'quote 不要包含 "L1: " 这类行号前缀，不要改写原文、不要替换标点符号、不要使用全角符号。',
 ].join('\n');
 
 /** 各任务的补充要求。 */
@@ -72,6 +80,9 @@ export function buildAiRepairMessages(
     options: { images?: number } = {},
 ): Array<{ role: 'system' | 'user'; content: string }> {
     const base = buildAiMessages(task, input, options);
+    const hint = errorSummary.includes('AI_EVIDENCE_MISMATCH')
+        ? '请把每条证据的 quote 改成该行正文里**逐字出现**的连续片段：不要带 "L1: " 行号前缀，不要改写原文或标点，不要使用全角符号。'
+        : '请按错误摘要逐项修正后重新输出。';
     return [
         ...base,
         {
@@ -79,6 +90,7 @@ export function buildAiRepairMessages(
             content: [
                 `上一次输出不符合约定，错误摘要：${errorSummary}`,
                 '请只重新输出一个符合 JSON Schema 的 JSON 对象，不要解释。',
+                hint,
             ].join('\n'),
         },
     ];

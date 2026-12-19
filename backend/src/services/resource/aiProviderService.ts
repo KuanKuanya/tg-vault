@@ -9,11 +9,14 @@ import { findForbiddenContent } from './aiRedactionService.js';
  *  1. 健康检查：`GET {baseUrl}/api/tags`，校验可达、列出模型并确认配置模型存在；
  *  2. 结构化生成：`POST {baseUrl}/api/chat` + `stream: false`；
  *     首选 `format` 传 JSON Schema，旧版不支持对象 format 时回退 `format: "json"`（能力探测结果缓存）；
- *  3. 参数控制：低温度（默认 0.1）、`num_ctx` 与 `num_predict` 可配，
+ *  3. 关闭思维链：请求体带 `think: false`。思维链模型（qwen3 等）默认先输出思维过程，
+ *     会把 `num_predict` 预算耗尽后交回**空正文**，表现为「模型输出不是合法 JSON」；
+ *     服务端不接受 `think` 字段时回退为不传该字段（能力探测结果缓存）；
+ *  4. 参数控制：低温度（默认 0.1）、`num_ctx` 与 `num_predict` 可配，
  *     使用 `AbortSignal.timeout(timeoutMs)`；
- *  4. 无工具调用：请求体只允许 model / messages / stream / format / options / keep_alive / images，
+ *  5. 无工具调用：请求体只允许 model / messages / stream / format / think / options / keep_alive / images，
  *     不暴露 function/tool，不传凭据、账号、网盘参数或可执行参数；
- *  5. 可重试错误：超时、连接失败、5xx、限流；不可重试：模型不存在、持续 Schema 非法、输入超限、配置错误。
+ *  6. 可重试错误：超时、连接失败、5xx、限流；不可重试：模型不存在、持续 Schema 非法、输入超限、配置错误。
  *
  * 本模块是**唯一**发起网络请求的 AI 模块；服务层不得在数据库事务里调用它。
  */
@@ -96,13 +99,21 @@ export interface OllamaEmbedOptions {
 /** format 能力探测缓存：键为 baseUrl + 模型，值为是否支持对象 format。 */
 const formatCapabilityCache = new Map<string, 'schema' | 'json'>();
 
+/** think 能力探测缓存：键为 baseUrl + 模型，值为服务端是否接受 `think` 字段。 */
+const thinkCapabilityCache = new Map<string, boolean>();
+
 /** 清理能力探测缓存（测试与配置变更后使用）。 */
 export function resetAiFormatCapabilityCache(): void {
     formatCapabilityCache.clear();
+    thinkCapabilityCache.clear();
 }
 
 /** 构造请求体：只放白名单字段，任何凭据/账号/网盘参数都没有入口。 */
-function buildChatBody(options: OllamaChatOptions, formatMode: 'schema' | 'json'): Record<string, unknown> {
+function buildChatBody(
+    options: OllamaChatOptions,
+    formatMode: 'schema' | 'json',
+    includeThink: boolean,
+): Record<string, unknown> {
     const body: Record<string, unknown> = {
         model: options.model,
         messages: options.messages,
@@ -116,6 +127,8 @@ function buildChatBody(options: OllamaChatOptions, formatMode: 'schema' | 'json'
             ...(options.numCtx ? { num_ctx: options.numCtx } : {}),
         },
     };
+    // 结构化产出不需要思维链；不关掉时思维链会吃光 num_predict 预算并返回空正文。
+    if (includeThink) body.think = false;
     if (options.keepAlive) body.keep_alive = options.keepAlive;
     if (options.images && options.images.length) body.images = options.images;
     return body;
@@ -187,29 +200,49 @@ function isFormatUnsupported(text: string): boolean {
     return /format|schema/i.test(text);
 }
 
+/** 判断 400 响应是否是「不支持 think 字段」。 */
+function isThinkUnsupported(text: string): boolean {
+    return /think/i.test(text);
+}
+
 /**
  * 调用 Ollama 生成结构化输出。
  *
  * 首次尝试使用 JSON Schema；若服务端不支持对象 format，则回退 `format: "json"`
  * 并把结论记入能力探测缓存（同一 baseUrl + 模型不再重复试错）。
+ *
+ * 同时默认关闭思维链（`think: false`）：思维链模型会把 `num_predict` 预算耗在
+ * 思维过程上，最终交回空正文；服务端不接受该字段时自动回退为不传该字段。
  */
 export async function callOllamaChat(options: OllamaChatOptions): Promise<OllamaChatResult> {
     const fetchImpl = options.fetchImpl ?? fetch;
     const cacheKey = `${options.baseUrl}|${options.model}`;
     let mode = formatCapabilityCache.get(cacheKey) ?? 'schema';
+    let includeThink = thinkCapabilityCache.get(cacheKey) ?? true;
     let response = await postJson(
         `${options.baseUrl}/api/chat`,
-        buildChatBody(options, mode),
+        buildChatBody(options, mode, includeThink),
         options.timeoutMs,
         fetchImpl,
         options.signal,
     );
+    if (response.status === 400 && includeThink && isThinkUnsupported(response.text)) {
+        thinkCapabilityCache.set(cacheKey, false);
+        includeThink = false;
+        response = await postJson(
+            `${options.baseUrl}/api/chat`,
+            buildChatBody(options, mode, includeThink),
+            options.timeoutMs,
+            fetchImpl,
+            options.signal,
+        );
+    }
     if (response.status === 400 && mode === 'schema' && isFormatUnsupported(response.text)) {
         formatCapabilityCache.set(cacheKey, 'json');
         mode = 'json';
         response = await postJson(
             `${options.baseUrl}/api/chat`,
-            buildChatBody(options, mode),
+            buildChatBody(options, mode, includeThink),
             options.timeoutMs,
             fetchImpl,
             options.signal,
@@ -220,12 +253,34 @@ export async function callOllamaChat(options: OllamaChatOptions): Promise<Ollama
     }
     const body = (response.json ?? {}) as {
         model?: string;
-        message?: { content?: string };
+        message?: { content?: string; thinking?: string };
         prompt_eval_count?: number;
         eval_count?: number;
         total_duration?: number;
+        done_reason?: string;
     };
     const content = typeof body.message?.content === 'string' ? body.message.content : '';
+    if (typeof body.done_reason === 'string' && body.done_reason === 'length') {
+        // 输出被 num_predict 截断：JSON 必然不完整，不能当成功，也不能当「非法 JSON」。
+        throw new AiProviderError(
+            '模型输出被长度上限截断，请调高 AI 配置的 maxOutputTokens',
+            'AI_OUTPUT_TRUNCATED',
+            502,
+            true,
+        );
+    }
+    if (!content.trim()) {
+        // 空正文不能再往下当「非法 JSON」处理，否则错误信息掩盖真实原因。
+        const thinkingLen = typeof body.message?.thinking === 'string' ? body.message.thinking.length : 0;
+        throw new AiProviderError(
+            thinkingLen > 0
+                ? '模型只返回了思维链内容，未产出正文'
+                : '模型未返回任何内容',
+            'AI_OUTPUT_EMPTY',
+            502,
+            true,
+        );
+    }
     return {
         content,
         model: typeof body.model === 'string' ? body.model : options.model,

@@ -375,6 +375,11 @@ export async function reserveAccountQuota(
  * - `committed = true`：远端已真实写入，占用量保留（台账记入 transferred，账号已用容量不变）；
  * - `committed = false`：未写入，预留额度归还（容量与当日计数都回落）；
  * - 跨日释放时按预留日期结算台账，当日计数只在预留日等于今天时才回落。
+ *
+ * P0-02 幂等与跨日保护：
+ * - **幂等**：只释放当日台账里仍然挂着的预留额度（`reserved_bytes`）。同一笔预留被重复释放
+ *   不会二次扣减账号计数，也不会二次累加台账的 transferred；
+ * - **跨日**：预留日不等于今天时，只归还容量计数，不动当日流量计数（否则会错扣今天的额度）。
  */
 export async function releaseAccountQuota(db: Pool = pool, input: ReleaseQuotaInput): Promise<void> {
     const id = accountId(input?.accountId);
@@ -388,9 +393,12 @@ export async function releaseAccountQuota(db: Pool = pool, input: ReleaseQuotaIn
             `SELECT ${LEDGER_COLUMNS} FROM resource_account_quota_ledger
              WHERE account_id = $1 AND quota_date = $2::date FOR UPDATE`, [id, day]);
         const current = ledger.rows[0];
-        const transferred = (current ? toRequiredCount(current.transferred_bytes) : 0) + (input.committed ? size : 0);
-        const reserved = Math.max(0, (current ? toRequiredCount(current.reserved_bytes) : 0) - size);
-        const ledgerUsed = Math.max(0, (current ? toRequiredCount(current.used_bytes) : 0) + (input.committed ? 0 : -size));
+        // 幂等保护：只释放仍然挂着的预留额度，重复释放不会二次扣减。
+        const outstanding = current ? toRequiredCount(current.reserved_bytes) : 0;
+        const releasable = Math.min(size, outstanding);
+        const transferred = (current ? toRequiredCount(current.transferred_bytes) : 0) + (input.committed ? releasable : 0);
+        const reserved = Math.max(0, outstanding - releasable);
+        const ledgerUsed = Math.max(0, (current ? toRequiredCount(current.used_bytes) : 0) + (input.committed ? 0 : -releasable));
         await client.query(`INSERT INTO resource_account_quota_ledger
             (account_id, quota_date, transferred_bytes, reserved_bytes, used_bytes)
             VALUES ($1, $2::date, $3::bigint, $4::bigint, $5::bigint)
@@ -399,11 +407,14 @@ export async function releaseAccountQuota(db: Pool = pool, input: ReleaseQuotaIn
                 reserved_bytes = EXCLUDED.reserved_bytes,
                 used_bytes = EXCLUDED.used_bytes,
                 updated_at = now()`, [id, day, String(transferred), String(reserved), String(ledgerUsed)]);
-        if (!input.committed) {
+        if (!input.committed && releasable > 0) {
+            // 跨日保护：当日流量计数只在预留日等于今天时才回落。
             await client.query(`UPDATE storage_accounts SET
                 used_bytes = GREATEST(0, used_bytes - $2::bigint),
-                daily_transfer_used_bytes = GREATEST(0, daily_transfer_used_bytes - $2::bigint)
-                WHERE id = $1`, [id, String(size)]);
+                daily_transfer_used_bytes = CASE WHEN $3::date = $4::date
+                    THEN GREATEST(0, daily_transfer_used_bytes - $2::bigint)
+                    ELSE daily_transfer_used_bytes END
+                WHERE id = $1`, [id, String(releasable), day, today()]);
         }
     });
 }
@@ -413,11 +424,17 @@ export async function releaseAccountQuota(db: Pool = pool, input: ReleaseQuotaIn
  *
  * 任何不满足的条件都抛带稳定错误码的错误：账号不存在、已停用、排空中、容量或当日流量已满。
  * 只读断言不修改任何计数；当日窗口过期时按「当日计数为零」判断（不写库）。
+ *
+ * P0-02：断言是纯只读操作，因此接受连接池、事务客户端或任何只提供 `query` 的句柄
+ * （调用方可能已在事务里，也可能传入窄接口的测试替身）。
  */
-export async function assertAccountWritable(db: Pool = pool, target: string | { accountId: string }): Promise<DistributionAccountCandidate> {
+export async function assertAccountWritable(
+    db: Pool | PoolClient | Pick<Pool, 'query'> | Pick<PoolClient, 'query'> = pool,
+    target: string | { accountId: string },
+): Promise<DistributionAccountCandidate> {
     const id = accountId(typeof target === 'string' ? target : target?.accountId);
     const day = today();
-    const result = await db.query<StorageAccountQuotaRow>(
+    const result = await (db as Pick<Pool, 'query'>).query<StorageAccountQuotaRow>(
         `SELECT ${ACCOUNT_COLUMNS} FROM storage_accounts WHERE id = $1`, [id]);
     const row = result.rows[0];
     if (!row) throw new StorageAccountQuotaError(detailOf('ACCOUNT_NOT_FOUND'), 'ACCOUNT_NOT_FOUND', 404);

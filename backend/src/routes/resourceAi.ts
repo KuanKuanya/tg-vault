@@ -9,6 +9,7 @@ import {
     readAiConfig,
     readAiSourceSettings,
     writeAiConfig,
+    writeAiSourceSettings,
     type AiTargetType,
     type AiTask,
 } from '../services/resource/aiConfigService.js';
@@ -29,6 +30,7 @@ import {
     enqueueAiJob,
     getAiJob,
     listAiJobs,
+    loadAiTargetRevision,
     type AiJobRecord,
 } from '../services/resource/aiJobService.js';
 import {
@@ -39,6 +41,7 @@ import {
     AiAdoptionError,
 } from '../services/resource/aiSuggestionService.js';
 import { aiManager } from '../services/resource/aiManager.js';
+import { enqueueImageAnalysis } from '../services/resource/imageAnalysisService.js';
 
 /**
  * M5 AI 辅助内容理解 HTTP 入口（总方案 §13.2、§13.6、§13.8）。
@@ -156,6 +159,27 @@ router.put('/config', async (req: Request, res: Response) => {
 });
 
 /**
+ * 来源级 AI 开关（P1-02 完整调用链）。
+ *
+ * 来源级开关只能收紧：缺省视为未开启，没有配置就不产生任何外部请求。
+ * 读取接口是唯一的写入口缺口补齐——此前 `writeAiSourceSettings` 无路由调用方，
+ * 导致来源级开关永远无法打开，AI 链路在来源维度上恒为 409。
+ */
+router.get('/source-settings', async (_req: Request, res: Response) => {
+    try {
+        return res.json({ settings: await readAiSourceSettings(pool) });
+    } catch (error) { return sendError(res, error); }
+});
+
+/** 更新来源级 AI 开关（整体覆盖；键必须是来源 UUID，值只含 enabled / reuseScope）。 */
+router.put('/source-settings', async (req: Request, res: Response) => {
+    try {
+        const settings = await writeAiSourceSettings(req.body?.settings ?? req.body, pool);
+        return res.json({ settings });
+    } catch (error) { return sendError(res, error); }
+});
+
+/**
  * Ollama 健康检查。
  *
  * AI 开关关闭时不发起任何外部请求，直接返回 `AI_DISABLED`，保持「默认关闭零请求」。
@@ -223,11 +247,41 @@ router.post('/tasks', async (req: Request, res: Response) => {
         if (targetType === 'candidate' && !source) {
             return res.status(404).json({ error: '候选不存在', code: 'AI_TARGET_NOT_FOUND' });
         }
-        const targetRevision = readString(req.body?.targetRevision)
-            ?? computeAiTargetRevision({
-                reviewVersion: source?.reviewVersion ?? 1,
-                appliedRawRevisionId: source?.appliedRawRevisionId ?? null,
+
+        // P1-03：图片分析必须走图片域专用的入队入口。
+        //
+        // 通用入队路径只准备**文本**快照，而图片任务需要的是受控图片快照
+        // （analysisId / imageId / sha256 / 文件引用）。走通用路径入队的图片任务
+        // 会被 worker 以 AI_INPUT_SNAPSHOT_MISSING 判死——页面上的「发起分析」
+        // 按钮看得见却点不通。这里显式分流到 enqueueImageAnalysis。
+        if (targetType === 'image_usage' && task === 'image_analyze') {
+            const health = await checkOllamaHealth({
+                baseUrl: config.baseUrl,
+                textModel: config.textModel,
+                visionModel: config.visionModel,
+                timeoutMs: Math.min(config.timeoutMs, 20_000),
             });
+            if (!health.reachable) {
+                return res.status(502).json({
+                    error: health.errorMessage ?? '无法连接 Ollama 服务',
+                    code: health.errorCode ?? 'AI_PROVIDER_UNREACHABLE',
+                });
+            }
+            const visionAvailable = health.models.some(item => item.name === config.visionModel
+                || item.name.split(':')[0] === config.visionModel.split(':')[0]);
+            if (!visionAvailable) {
+                return res.status(409).json({ error: 'Ollama 中不存在配置的视觉模型', code: 'AI_MODEL_NOT_FOUND' });
+            }
+            const result = await enqueueImageAnalysis({ db: pool, usageId: targetId });
+            return res.status(201).json({ job: result.job, analysis: result.analysis });
+        }
+        // P1-02：目标修订号以**服务端权威读数**为准（与 worker 发送前的二次校验同源）。
+        // 不采信客户端自报的版本号：非 candidate 目标（image_usage）此前用候选口径算出
+        // `v1:raw:none`，与真实修订不一致，入队后立刻被判 superseded。
+        const targetRevision = await loadAiTargetRevision(targetType, targetId, pool);
+        if (!targetRevision) {
+            return res.status(409).json({ error: '目标修订不可判定，不入队', code: 'AI_TARGET_REVISION_UNAVAILABLE' });
+        }
 
         const model = modelForTask(config, task);
         const health = await checkOllamaHealth({

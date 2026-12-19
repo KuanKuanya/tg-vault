@@ -24,6 +24,7 @@ import {
     type HaloPublicationClient,
 } from './haloPublicationClient.js';
 import { bindingFrozenPredicate, findEffectiveFreezes, resolveBindingFreezeScopes } from './freezeGate.js';
+import { readSourceWriteBlock } from './writeGate.js';
 
 /**
  * M2 Halo 发布绑定协议 worker（发布契约 §2.1、§5.2、§6）。
@@ -145,18 +146,43 @@ export function isSupportedBindingOperation(operation: string): operation is Hal
     return OPERATIONS.has(operation);
 }
 
-/** 可领取条件：新版事件、到期可取、绑定无未决对账阻塞、同绑定无在途事件。 */
-const CLAIMABLE_PREDICATE = `
+/**
+ * 基础可领取条件：新版事件、到期可取、同绑定无在途事件。
+ *
+ * 冻结与未决对账阻塞**不**写在这里：常规发布要挡它们，安全处置（只收缩曝光）不能挡。
+ * 这正是 P0-05 的核心——「冻结、暂停、未决写入存在时仍可执行收缩曝光」。
+ */
+const CLAIMABLE_BASE_PREDICATE = `
     event.protocol_version >= 2
     AND event.binding_id IS NOT NULL
     AND ((event.state IN ('pending', 'failed') AND event.available_at <= now())
         OR (event.state = 'processing' AND event.lease_expires_at <= now()))
-    AND NOT EXISTS (SELECT 1 FROM resource_halo_reconciliation_blocks block
-        WHERE block.binding_id = event.binding_id AND block.state = 'open')
     AND NOT EXISTS (SELECT 1 FROM resource_halo_publish_outbox active
         WHERE active.binding_id = event.binding_id AND active.state = 'processing'
             AND active.lease_expires_at > now())
+`;
+
+/** 常规操作的可领取条件：冻结与未决对账阻塞都要挡住（新增外部写入为零）。 */
+const CLAIMABLE_PREDICATE = `${CLAIMABLE_BASE_PREDICATE}
+    AND NOT EXISTS (SELECT 1 FROM resource_halo_reconciliation_blocks block
+        WHERE block.binding_id = event.binding_id AND block.state = 'open')
     AND NOT ${bindingFrozenPredicate('event')}
+`;
+
+/**
+ * 安全处置操作的可领取条件。
+ *
+ * 安全处置只收缩曝光（紧急撤回 / 隐藏来源 / 关闭下载），**不得**被冻结或未决远端写入挡住：
+ * 撤回优先于冻结与对账阻塞（总方案 §15.2、发布契约 §4）。
+ * 入队侧（`haloPublicationBindingService`）已按同一口径放行，两侧必须一致，
+ * 否则事件会永久滞留在 pending（入队允许、领取拒绝）。
+ *
+ * 但**本事件自己**产生的未决写入仍然挡住重发：结果未知的远端写入只能核对，不能重复提交
+ * （否则会把一次「结果未知」变成两次写入）。其它事件留下的未决写入不挡安全处置。
+ */
+const SAFETY_CLAIMABLE_PREDICATE = `${CLAIMABLE_BASE_PREDICATE}
+    AND NOT EXISTS (SELECT 1 FROM resource_halo_reconciliation_blocks own_block
+        WHERE own_block.outbox_event_id = event.id AND own_block.state = 'open')
 `;
 
 /**
@@ -181,15 +207,18 @@ export async function claimHaloBindingPublishEvent(
             const candidate = await client.query<{ id: string; binding_id: string }>(
                 `SELECT event.id, event.binding_id
                  FROM resource_halo_publish_outbox event
-                 WHERE ${CLAIMABLE_PREDICATE}
-                   AND (
-                       event.operation = ANY($1::text[])
-                       OR event.publish_revision = (
+                 WHERE (
+                       ( ${CLAIMABLE_PREDICATE}
+                         AND event.publish_revision = (
                             SELECT MIN(pending.publish_revision) FROM resource_halo_publish_outbox pending
                             WHERE pending.binding_id = event.binding_id AND pending.protocol_version >= 2
                                 AND ((pending.state IN ('pending', 'failed') AND pending.available_at <= now())
                                     OR (pending.state = 'processing' AND pending.lease_expires_at <= now())))
-                   )
+                       )
+                    OR ( ${SAFETY_CLAIMABLE_PREDICATE}
+                         AND event.operation = ANY($1::text[])
+                       )
+                 )
                  ORDER BY (event.operation = ANY($1::text[])) DESC,
                           event.available_at, event.created_at, event.id
                  LIMIT 1`,
@@ -205,9 +234,20 @@ export async function claimHaloBindingPublishEvent(
                 `SELECT event.id, event.binding_id, event.publish_revision, event.operation, event.payload,
                         event.payload_digest, event.idempotency_key, event.attempts, event.execution_generation
                  FROM resource_halo_publish_outbox event
-                 WHERE event.id = $1 AND ${CLAIMABLE_PREDICATE}
+                 WHERE event.id = $1 AND (
+                       ( ${CLAIMABLE_PREDICATE}
+                         AND event.publish_revision = (
+                            SELECT MIN(pending.publish_revision) FROM resource_halo_publish_outbox pending
+                            WHERE pending.binding_id = event.binding_id AND pending.protocol_version >= 2
+                                AND ((pending.state IN ('pending', 'failed') AND pending.available_at <= now())
+                                    OR (pending.state = 'processing' AND pending.lease_expires_at <= now())))
+                       )
+                    OR ( ${SAFETY_CLAIMABLE_PREDICATE}
+                         AND event.operation = ANY($2::text[])
+                       )
+                 )
                  FOR UPDATE SKIP LOCKED`,
-                [picked.id],
+                [picked.id, [...SAFETY_OPERATIONS]],
             );
             const row = locked.rows[0];
             if (!row) continue;
@@ -455,6 +495,14 @@ export async function processOneHaloBindingPublishEvent(
             await settleEvent(db, claimed, 'dead', { errorCode: 'FROZEN_BLOCKED' });
             return 'rejected';
         }
+        // P0-02：来源暂停（来源停用 / automation gate 暂停）时不得下发。
+        // 暂停是临时状态：事件退回等待态，来源恢复后可继续，不做终态失败。
+        const sourceBlock = await readBindingSourceWriteBlock(db, claimed.bindingId);
+        if (sourceBlock) {
+            await recordStepFailure(db, claimed, primaryStep, requestId, sourceBlock, 'failed');
+            await settleEvent(db, claimed, 'failed', { errorCode: sourceBlock, backoffMs: backoffFor(retryBaseMs, claimed.attempts) });
+            return 'retrying';
+        }
     }
 
     let response: HaloCommandResponse;
@@ -635,6 +683,22 @@ async function readBindingRow(db: Pool, bindingId: string) {
         [bindingId],
     );
     return result.rows[0] ?? null;
+}
+
+/**
+ * P0-02 来源暂停闸门：绑定对应的候选所属来源被停用或 automation gate 暂停时阻断下发。
+ *
+ * 绑定没有候选（candidate_id 为空）时不阻断：没有候选就没有可暂停的来源。
+ */
+async function readBindingSourceWriteBlock(db: Pool, bindingId: string): Promise<string | null> {
+    const result = await db.query<{ source_id: string | null }>(
+        `SELECT candidate.source_id
+           FROM resource_publication_bindings binding
+           LEFT JOIN resource_candidates candidate ON candidate.id = binding.candidate_id
+          WHERE binding.id = $1`, [bindingId]);
+    const sourceId = result.rows[0]?.source_id ? String(result.rows[0].source_id) : null;
+    if (!sourceId) return null;
+    return readSourceWriteBlock(db, sourceId);
 }
 
 async function readStepLedger(db: Pool, outboxEventId: string) {

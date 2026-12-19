@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../../db/transaction.js';
 import { canonicalJson, sha256Digest } from './dedupService.js';
+import { findEffectiveFreezes, resolveCandidateFreezeScopes } from './freezeGate.js';
 
 /**
  * M2 网盘执行服务：执行路由接管、共用外部操作记录、统一授权判定与未知结果对账。
@@ -1768,6 +1769,10 @@ export async function markSending(db: ExecutionDb, input: MarkSendingInput): Pro
         // 冻结核对：全局、站点与来源三层门禁。
         await assertNotPaused(client, routeKey.sourceId, row.action, await resolveSiteKey(client, row.target_id));
 
+        // P0-02 冻结核对：发送前复核冻结事实（候选 / 主档 / 发行版本 / 来源）。
+        // 冻结后已排队的事件同样不得发送——判定来自 `resource_freeze_records`（单一真相源）。
+        await assertTargetNotFrozen(client, row.target_id, routeKey.sourceId);
+
         // 授权复核。
         const now = await databaseClock(client);
         if (input.decision) {
@@ -1850,6 +1855,30 @@ async function assertNotPaused(client: PoolClient, sourceId: string, action: str
     const paused = result.rows.find(row => row.mode === 'paused');
     if (paused) {
         throw new DistributionExecutionError('来源处于暂停门禁', 409, 'EXECUTION_PAUSED', { scopeKey: paused.scope_key, action });
+    }
+}
+
+/**
+ * P0-02 发送前冻结核对：按业务目标反查候选，按「候选 + 主档 + 发行版本 + 来源」解析冻结范围。
+ *
+ * 找不到候选时不做判定（没有候选就没有可冻结的范围），不把「查不到」当成「已冻结」。
+ */
+async function assertTargetNotFrozen(client: PoolClient, targetId: string | null, sourceId: string | null): Promise<void> {
+    if (!targetId) return;
+    const resolved = await client.query<{ candidate_id: string }>(
+        `SELECT plan.candidate_id
+           FROM resource_distribution_targets target
+           JOIN resource_distribution_plans plan ON plan.id = target.plan_id
+          WHERE target.id = $1`, [targetId]);
+    const candidateId = resolved.rows[0]?.candidate_id;
+    if (!candidateId) return;
+    const scopes = await resolveCandidateFreezeScopes(client, candidateId);
+    if (sourceId) scopes.push({ scopeType: 'source', scopeId: sourceId });
+    const blocks = await findEffectiveFreezes(client, scopes);
+    if (blocks.length) {
+        throw new DistributionExecutionError('目标已冻结，不得发起新的外部写入', 409, 'FROZEN_BLOCKED', {
+            candidateId: String(candidateId),
+        });
     }
 }
 

@@ -76,6 +76,8 @@ export const resourceImages = {
     reviewed: 'Review state updated: {{state}}',
 
     analysesTitle: 'Recognition results',
+    startAnalysis: 'Start analysis',
+    analysisEnqueued: 'Analysis task enqueued. The model runs on the server; the result appears after it finishes.',
     analysesHint: 'A recognition result is only a suggestion: adopting it needs a human confirmation, and it applies to this usage only.',
     analysesEmpty: 'This usage has no recognition result yet.',
     analysisModel: 'Model',

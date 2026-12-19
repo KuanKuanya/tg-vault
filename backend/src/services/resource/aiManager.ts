@@ -106,16 +106,30 @@ function restoreAiInput(snapshot: Record<string, unknown> | null): AiInput | nul
     };
 }
 
+/**
+ * 允许「修复重试」的错误码。
+ *
+ * 结构不合法（AI_OUTPUT_SCHEMA_INVALID）与证据不合格（AI_EVIDENCE_MISMATCH）
+ * 都属于「模型能靠一次带错误摘要的重问改好」的情形：前者是字段/类型不对，
+ * 后者是引用没落在原文上。其余错误（配置、超时、不可达）不做重问，直接按可重试性处理。
+ */
+const REPAIRABLE_OUTPUT_CODES = new Set(['AI_OUTPUT_SCHEMA_INVALID', 'AI_EVIDENCE_MISMATCH']);
+
 /** 计算错误摘要（只含结构信息，不含原文）。 */
 function summarizeError(error: unknown): string {
     if (error instanceof AiProviderError) return `${error.code}: ${error.message}`;
     if (error && typeof error === 'object' && 'code' in error) {
         const code = String((error as { code: unknown }).code);
-        const details = (error as { details?: { issues?: Array<{ path?: string; code?: string }> } }).details;
+        const details = (error as { details?: { issues?: Array<{ path?: string; code?: string }>; fields?: string[] } }).details;
         const issues = Array.isArray(details?.issues)
             ? details!.issues!.map(issue => `${issue.path ?? ''}:${issue.code ?? ''}`).join(',')
             : '';
-        return issues ? `${code}: ${issues}` : code;
+        const fields = Array.isArray(details?.fields) && details!.fields!.length
+            ? details!.fields!.join(',')
+            : '';
+        if (issues) return `${code}: ${issues}`;
+        if (fields) return `${code}: ${fields}`;
+        return code;
     }
     return 'AI_OUTPUT_FORMAT_INVALID';
 }
@@ -536,7 +550,7 @@ export class AiManager {
                     validated = this.parseAndValidate(job.task, first.content, input, allowedCategories);
                 } catch (error) {
                     const code = (error as { code?: string })?.code;
-                    if (code !== 'AI_OUTPUT_SCHEMA_INVALID') throw error;
+                    if (!REPAIRABLE_OUTPUT_CODES.has(code ?? '')) throw error;
                     const repairMessages = buildAiRepairMessages(job.task, input, summarizeError(error), { images: 1 });
                     const repair = await callOllamaChat({
                         baseUrl: config.baseUrl,
@@ -565,8 +579,9 @@ export class AiManager {
             } else if (!providerError) {
                 this.recordSuccess();
             }
-            // 推理失败：分析记录标记 failed（成功结果才可采纳）。
-            await markImageAnalysisFailed(this.database, snapshot.analysisId).catch(() => undefined);
+            // 推理失败：只有**终态**失败才把分析记录标记 failed。
+            // 可重试失败（超时 / 不可达）时分析记录保持 pending——
+            // 否则重试成功后 `applyImageAnalysisOutput` 无从写入，任务与分析状态必然不一致。
             const resolution = await markAiJobFailed({
                 jobId: job.id,
                 attempts: job.attempts,
@@ -576,6 +591,9 @@ export class AiManager {
                 errorDetail: providerError?.message ?? (error as Error)?.message ?? 'AI 校验失败',
                 leaseToken: job.leaseToken,
             }, this.database);
+            if (resolution.status === 'dead') {
+                await markImageAnalysisFailed(this.database, snapshot.analysisId).catch(() => undefined);
+            }
             return { outcome: 'failed', reason: resolution.status, jobId: job.id };
         }
 
@@ -653,7 +671,7 @@ export class AiManager {
             return { validated, repairUsed: false, promptEvalCount, evalCount };
         } catch (error) {
             const code = (error as { code?: string })?.code;
-            if (code !== 'AI_OUTPUT_SCHEMA_INVALID') throw error;
+            if (!REPAIRABLE_OUTPUT_CODES.has(code ?? '')) throw error;
             const repairMessages = buildAiRepairMessages(job.task, input, summarizeError(error));
             const repair = await callOllamaChat({
                 baseUrl: config.baseUrl,
@@ -679,7 +697,7 @@ export class AiManager {
     private parseAndValidate(task: AiTask, content: string, input: AiInput, allowedCategories: string[]): AiValidatedOutput {
         let raw: unknown;
         try {
-            raw = JSON.parse(content);
+            raw = JSON.parse(stripJsonFence(content));
         } catch {
             const error = new Error('模型输出不是合法 JSON') as Error & { code: string };
             error.code = 'AI_OUTPUT_SCHEMA_INVALID';
@@ -687,6 +705,21 @@ export class AiManager {
         }
         return validateAiOutput(task, raw, input, { allowedCategories });
     }
+}
+
+/**
+ * 剥掉模型输出里的 ```json / ``` 围栏（P1-03）。
+ *
+ * 视觉模型与文本模型都常把 JSON 包在围栏里；不剥围栏时合法输出会被判为
+ * 「模型输出不是合法 JSON」，重试也救不回来。
+ */
+export function stripJsonFence(content: string): string {
+    const text = typeof content === 'string' ? content.trim() : '';
+    if (!text.startsWith('```')) return text;
+    const withoutOpening = text.replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '');
+    const closing = withoutOpening.lastIndexOf('```');
+    const body = closing >= 0 ? withoutOpening.slice(0, closing) : withoutOpening;
+    return body.trim();
 }
 
 /** 进程级单例（供 HTTP 接口读取熔断状态与暂停状态）。 */

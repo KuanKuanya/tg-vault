@@ -61,15 +61,58 @@ export function inconclusive(reasonCode: string, detail: Record<string, unknown>
 }
 
 /**
+ * 只收缩曝光的操作：紧急撤回 / 隐藏来源 / 关闭下载。
+ *
+ * 这些操作成功后的远端状态应当是「不可见或下载已关闭」；
+ * 其余操作（发布 / 更新 / 恢复）成功后的远端状态应当是「可见」。
+ */
+const SHRINKING_OPERATIONS = new Set(['UNPUBLISH', 'HIDE_SOURCE', 'DISABLE_DOWNLOAD']);
+
+/**
+ * 判定远端曝光状态是否符合本次操作的预期。
+ *
+ * 缺证据不算符合：`visible` 为空时既不能算「已隐藏」也不能算「已可见」，
+ * 必须有远端明确回报的状态才允许确认成功（P0-06）。
+ */
+function visibilitySatisfied(operation: string | null, view: { visible: string | null; downloadEnabled: boolean | null }): boolean {
+    if (!operation) return false;
+    const visible = view.visible ?? null;
+    const downloadEnabled = view.downloadEnabled ?? null;
+    if (SHRINKING_OPERATIONS.has(operation)) {
+        // 收缩类：远端明确不可见，或下载入口已明确关闭，才算完成。
+        const explicitlyHidden = typeof visible === 'string' && visible !== 'PUBLIC';
+        const downloadClosed = downloadEnabled === false;
+        return explicitlyHidden || downloadClosed;
+    }
+    // 常规发布：远端必须明确可见。
+    return visible === 'PUBLIC';
+}
+
+/**
+ * 判定远端已应用摘要是否与本次事件的载荷摘要一致。
+ *
+ * 远端不回报摘要时**不算通过**：没有证据不是好证据，
+ * 只凭版本号就确认成功会把「摘要不同」的真实漂移掩盖掉（P0-06）。
+ */
+function digestSatisfied(context: ReconciliationVerificationContext, remoteDigest: string | null): boolean {
+    if (!context.payloadDigest || !remoteDigest) return false;
+    return context.payloadDigest === remoteDigest;
+}
+
+/**
  * 基于 Halo 绑定视图与命令视图的真实核验（发布契约 §6）。
  *
  * 判定顺序：
- * 1. 绑定视图的 `appliedRevision` 已不低于事件发布版本 → 远端已应用；
- * 2. 否则回读该版本的命令视图：
- *    - `applied` → 远端已应用（远端水位滞后但结果已落地）；
+ * 1. 绑定视图的 `appliedRevision` 已不低于事件发布版本 → 远端版本达标；
+ * 2. 摘要必须由远端回报且与事件载荷摘要一致 → 摘要达标；
+ * 3. 远端实际曝光状态必须符合本次操作的预期 → 曝光状态达标；
+ * 4. **版本、摘要、曝光状态三者全部符合**才允许判定「已应用」；
+ *    任一要素缺失或不符一律证据不足（保留阻塞），不得只凭其中一项确认成功；
+ * 5. 版本未达标时回读命令视图：
+ *    - `applied` → 仍需三要素全部符合才确认成功；
  *    - `accepted` / `applying` → 远端仍在处理中，证据不足，保留阻塞；
  *    - `failed` / `blocked` → 远端确认未应用，可重新提交；
- * 3. 任何一次回读失败 → 证据不足，保留阻塞。
+ * 6. 任何一次回读失败 → 证据不足，保留阻塞。
  *
  * 核验器绝不接受人工说明作为依据：无法回读就一定不解除。
  */
@@ -102,7 +145,21 @@ export async function verifyHaloReconciliationBlock(
         remoteDownloadEnabled: view.downloadEnabled ?? null,
     };
 
-    if (remoteApplied !== null && compareRevision(remoteApplied, context.publishRevision) >= 0) {
+    // 三要素：版本、摘要、实际曝光状态。缺任何一项都不允许确认成功。
+    const versionSatisfied = remoteApplied !== null && compareRevision(remoteApplied, context.publishRevision) >= 0;
+    const digestOk = digestSatisfied(context, view.appliedDigest ?? null);
+    const visibilityOk = visibilitySatisfied(context.operation, view);
+    detail.versionSatisfied = versionSatisfied;
+    detail.digestSatisfied = digestOk;
+    detail.visibilitySatisfied = visibilityOk;
+
+    if (versionSatisfied) {
+        if (!digestOk) {
+            return inconclusive('REMOTE_DIGEST_UNVERIFIED', detail);
+        }
+        if (!visibilityOk) {
+            return inconclusive('REMOTE_VISIBILITY_UNVERIFIED', detail);
+        }
         return { conclusive: true, applied: true, detail, reasonCode: 'REMOTE_APPLIED' };
     }
 
@@ -118,6 +175,16 @@ export async function verifyHaloReconciliationBlock(
     }
 
     if (commandStatus === 'applied') {
+        // 命令已应用，但结论仍要求三要素全部符合。
+        if (!versionSatisfied) {
+            return inconclusive('REMOTE_VERSION_UNVERIFIED', detail);
+        }
+        if (!digestOk) {
+            return inconclusive('REMOTE_DIGEST_UNVERIFIED', detail);
+        }
+        if (!visibilityOk) {
+            return inconclusive('REMOTE_VISIBILITY_UNVERIFIED', detail);
+        }
         return { conclusive: true, applied: true, detail, reasonCode: 'REMOTE_COMMAND_APPLIED' };
     }
     if (commandStatus === 'accepted' || commandStatus === 'applying') {

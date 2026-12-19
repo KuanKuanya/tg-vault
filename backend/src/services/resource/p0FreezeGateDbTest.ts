@@ -29,8 +29,12 @@ import { buildManifest } from './manifestService.js';
  * 2. 新协议发布绑定（protocol_version >= 2）；
  * 3. 网盘分发写入（`resource_distribution_targets`）。
  *
- * 每条路径都验证：冻结后已排队的事件不再被领取、不再发起远端写入；
- * 解冻后同一事件能够继续被领取（闸门不是单向死锁）。
+ * 每条路径都验证：冻结后已排队的事件不再被领取、不再发起远端写入。
+ *
+ * P0-04 显式恢复协议：**解冻不等于自动恢复**。经服务层解冻（`releaseFreeze`）的旧排队任务
+ * 会被作废（终态），不得在解冻后续跑；重新上线必须由显式动作触发。
+ * 冻结事实的**台账直改**（`releaseFreezeRecord`）只用于构造「领取之后被冻结」这一时序，
+ * 不代表恢复协议。
  */
 
 const content = Buffer.from('p0-02 freeze gate fixture');

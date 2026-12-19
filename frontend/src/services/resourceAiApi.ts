@@ -163,6 +163,16 @@ export interface AiTaskRequest {
     targetRevision?: string;
 }
 
+/**
+ * P1-02 来源级 AI 开关。
+ *
+ * 来源级开关只能收紧：缺省视为未开启；没有配置就不产生任何外部请求。
+ */
+export interface AiSourceSetting {
+    enabled: boolean;
+    reuseScope?: string;
+}
+
 /** 批量入队请求体。 */
 export interface AiBatchRequest {
     targetType: AiTargetType;
@@ -226,6 +236,23 @@ export const aiApi = {
     /** 检查模型服务连通性与模型清单。 */
     checkHealth(body: { baseUrl?: string; textModel?: string; visionModel?: string } = {}) {
         return post<AiHealthResult>(`${aiPath}/health`, body);
+    },
+    /**
+     * P1-02：读取来源级 AI 开关。
+     *
+     * 缺省视为未开启——没有配置就没有任何 AI 外部请求。
+     */
+    getSourceSettings(signal?: AbortSignal) {
+        return apiJson<{ settings: Record<string, AiSourceSetting> }>(`${aiPath}/source-settings`, {
+            signal, headers: getApiHeaders(), cache: 'no-store',
+        });
+    },
+    /** P1-02：保存来源级 AI 开关（整体覆盖；键为来源 ID）。 */
+    updateSourceSettings(settings: Record<string, AiSourceSetting>) {
+        return apiJson<{ settings: Record<string, AiSourceSetting> }>(`${aiPath}/source-settings`, {
+            method: 'PUT', body: JSON.stringify({ settings }),
+            headers: getApiHeaders({ 'Content-Type': 'application/json' }),
+        });
     },
     /** 为单个目标入队一个 AI 任务。 */
     enqueueTask(body: AiTaskRequest) {

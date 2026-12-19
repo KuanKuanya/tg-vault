@@ -103,7 +103,7 @@ test('M6 图片入库：受控副本入库 → 三层登记 → 幂等 → 多�
             assert.match(analyses[0].inputHash, /^[0-9a-f]{64}$/);
             assert.match(analyses[0].reuseScopeHash, /^[0-9a-f]{64}$/);
             assert.equal(analyses[0].model, 'qwen2.5-vl:7b');
-            assert.equal(analyses[0].promptVersion, 'ai-prompt-v1');
+            assert.equal(analyses[0].promptVersion, 'ai-prompt-v2');
             assert.equal(analyses[0].schemaVersion, 'ai-schema-v1');
             assert.equal(analyses[0].taxonomyVersion, 'image-taxonomy-v1');
 

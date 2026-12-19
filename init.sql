@@ -3915,7 +3915,9 @@ CREATE INDEX resource_external_operations_state_updated_idx ON public.resource_e
 
 CREATE INDEX resource_external_operations_target_idx ON public.resource_external_operations USING btree (target_id);
 
-CREATE UNIQUE INDEX resource_freeze_records_active_scope_idx ON public.resource_freeze_records USING btree (scope_type, scope_id) WHERE (state = 'frozen'::text);
+CREATE UNIQUE INDEX resource_freeze_records_active_request_scope_idx ON public.resource_freeze_records USING btree (scope_type, scope_id, takedown_request_id) WHERE ((state = 'frozen'::text) AND (takedown_request_id IS NOT NULL));
+
+CREATE UNIQUE INDEX resource_freeze_records_active_standalone_scope_idx ON public.resource_freeze_records USING btree (scope_type, scope_id) WHERE ((state = 'frozen'::text) AND (takedown_request_id IS NULL));
 
 CREATE INDEX resource_freeze_records_request_idx ON public.resource_freeze_records USING btree (takedown_request_id);
 

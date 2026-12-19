@@ -31,7 +31,9 @@ function commandResponse(overrides: Partial<HaloCommandResponse> = {}): HaloComm
         errorCode: null,
         highestAcceptedRevision: '3',
         appliedRevision: '3',
-        appliedDigest: null,
+        // P0-06：确认成功要求版本、摘要、曝光状态三者全部符合；
+        // 远端不回报摘要时必须判 inconclusive（REMOTE_DIGEST_UNVERIFIED）。
+        appliedDigest: 'sha256:' + 'a'.repeat(64),
         remoteVersion: 'rv-1',
         manualLockVersion: null,
         manualUnpublished: false,
@@ -55,7 +57,8 @@ function bindingView(overrides: Partial<HaloBindingView> = {}): HaloBindingView 
         externalKey: 'ext-1',
         publishRevision: '3',
         appliedRevision: '3',
-        appliedDigest: null,
+        // P0-06：读回的绑定同样必须带上一致摘要，否则只能判证据不足。
+        appliedDigest: 'sha256:' + 'a'.repeat(64),
         remoteVersion: 'rv-1',
         manualLockVersion: null,
         manualUnpublished: false,

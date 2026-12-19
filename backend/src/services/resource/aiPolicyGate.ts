@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { pool } from '../../db/index.js';
+import { findEffectiveFreezes, resolveCandidateFreezeScopes, type FreezeScope } from './freezeGate.js';
 import type { AiConfig, AiSourceSetting, AiTargetType, AiTask } from './aiConfigService.js';
 
 /**
@@ -101,6 +102,30 @@ export async function loadAiPolicySnapshot(sourceId: string, database: AiGateDb 
 }
 
 /**
+ * P0-02：候选的冻结范围按**单一真相源**（`freezeGate`）解析：
+ * 候选 + 主档 + 发行版本 + 来源。
+ *
+ * 此前只查 `scope_type = 'candidate'`，主档 / 版本 / 来源被冻结时 AI 仍会继续发送，
+ * 与分发、发布路径的冻结口径不一致。
+ */
+async function isCandidateFrozen(
+    database: AiGateDb,
+    candidateId: string,
+    sourceId: string | null,
+): Promise<boolean> {
+    const scopes: FreezeScope[] = await resolveCandidateFreezeScopes(database, candidateId);
+    if (sourceId) scopes.push({ scopeType: 'source', scopeId: String(sourceId) });
+    const blocks = await findEffectiveFreezes(database, scopes);
+    return blocks.length > 0;
+}
+
+/** 通用冻结判定（按给定范围查 `resource_freeze_records`）。 */
+async function isFrozen(database: AiGateDb, scopes: FreezeScope[]): Promise<boolean> {
+    const blocks = await findEffectiveFreezes(database, scopes);
+    return blocks.length > 0;
+}
+
+/**
  * 读取目标上下文（来源、状态、冻结情况）。
  *
  * 目标不存在时返回 null，由调用方按「目标不存在」处理（不得当成可发送）。
@@ -112,22 +137,21 @@ export async function loadAiTargetContext(
 ): Promise<AiTargetContext | null> {
     if (targetType === 'candidate') {
         const result = await database.query(`SELECT c.id, c.source_id, c.resource_type, c.status,
-                s.enabled AS source_enabled,
-                EXISTS (SELECT 1 FROM resource_freeze_records f
-                        WHERE f.scope_type = 'candidate' AND f.scope_id = c.id AND f.state = 'frozen') AS frozen
+                s.enabled AS source_enabled
             FROM resource_candidates c
             LEFT JOIN resource_sources s ON s.id = c.source_id
             WHERE c.id = $1`, [targetId]);
         const row = result.rows[0];
         if (!row) return null;
+        const sourceId = row.source_id ? String(row.source_id) : null;
         return {
             targetType,
             targetId: String(row.id),
-            sourceId: row.source_id ? String(row.source_id) : null,
+            sourceId,
             sourceEnabled: row.source_enabled === true,
             resourceType: row.resource_type ? String(row.resource_type) : null,
             targetStatus: row.status ? String(row.status) : null,
-            frozen: row.frozen === true,
+            frozen: await isCandidateFrozen(database, String(row.id), sourceId),
         };
     }
     // image_usage 属于 M6 图片域；该表尚未落地时明确判定为不可发送，而不是静默放行。
@@ -137,22 +161,23 @@ export async function loadAiTargetContext(
             '图片 usage 域尚未落地，暂不支持对图片 usage 发起 AI 任务');
     }
     const result = await database.query(`SELECT u.id, u.source_id, u.review_state,
-            s.enabled AS source_enabled,
-            EXISTS (SELECT 1 FROM resource_freeze_records f
-                    WHERE f.scope_type = 'image_usage' AND f.scope_id = u.id AND f.state = 'frozen') AS frozen
+            s.enabled AS source_enabled
         FROM resource_image_usages u
         LEFT JOIN resource_sources s ON s.id = u.source_id
         WHERE u.id = $1`, [targetId]);
     const row = result.rows[0];
     if (!row) return null;
+    const usageSourceId = row.source_id ? String(row.source_id) : null;
+    const freezeScopes: FreezeScope[] = [{ scopeType: 'image_usage', scopeId: String(row.id) }];
+    if (usageSourceId) freezeScopes.push({ scopeType: 'source', scopeId: usageSourceId });
     return {
         targetType,
         targetId: String(row.id),
-        sourceId: row.source_id ? String(row.source_id) : null,
+        sourceId: usageSourceId,
         sourceEnabled: row.source_enabled === true,
         resourceType: null,
         targetStatus: row.review_state ? String(row.review_state) : null,
-        frozen: row.frozen === true,
+        frozen: await isFrozen(database, freezeScopes),
     };
 }
 

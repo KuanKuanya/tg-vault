@@ -460,6 +460,64 @@ const resourceApi = {
         const payload = await json<{ items: TakedownRequestItem[] }>('/api/resource-publication/takedown-requests?limit=50', { signal, cache: 'no-store' });
         return payload.items;
     },
+    /**
+     * P1-05 投诉登记：同一范围 + 同一原因重复投诉幂等（服务端返回既有工单）。
+     *
+     * 证据原样提交给服务端校验：非 JSON 对象会被拒绝，不会被静默丢弃。
+     */
+    createTakedownRequest(body: {
+        scopeType: string;
+        scopeId: string;
+        origin: string;
+        reasonCode: string;
+        evidence?: Record<string, unknown> | null;
+        assignedTo?: string | null;
+        deadlineAt?: string | null;
+    }) {
+        return json<{ request: TakedownRequestItem; created: boolean }>('/api/resource-publication/takedown-requests', {
+            method: 'POST', body: JSON.stringify(body),
+        });
+    },
+    /** 核实工单：核实即冻结（冻结优先于任何自动发布、重新分享与 AI 处理）。 */
+    verifyTakedownRequest(requestId: string, body: { note?: string | null } = {}) {
+        return json<{ request: TakedownRequestItem; freeze: { id: string; state: string } }>(
+            `/api/resource-publication/takedown-requests/${encodeURIComponent(requestId)}/verify`,
+            { method: 'POST', body: JSON.stringify(body) },
+        );
+    },
+    /** 执行下架：服务端逐项执行并闭环；未完成动作返回 409 与未完成清单。 */
+    executeTakedownRequest(requestId: string) {
+        return json<{ request: TakedownRequestItem; actions: unknown[]; completed: boolean }>(
+            `/api/resource-publication/takedown-requests/${encodeURIComponent(requestId)}/execute`,
+            { method: 'POST', body: JSON.stringify({}) },
+        );
+    },
+    /** 拒绝投诉：解冻后仍需更高发布版本才能重新上线。 */
+    rejectTakedownRequest(requestId: string, body: { note: string }) {
+        return json<{ request: TakedownRequestItem }>(
+            `/api/resource-publication/takedown-requests/${encodeURIComponent(requestId)}/reject`,
+            { method: 'POST', body: JSON.stringify(body) },
+        );
+    },
+    /** 关闭工单：只允许从「已下架」或「已拒绝」进入。 */
+    closeTakedownRequest(requestId: string, body: { note?: string | null } = {}) {
+        return json<{ request: TakedownRequestItem }>(
+            `/api/resource-publication/takedown-requests/${encodeURIComponent(requestId)}/close`,
+            { method: 'POST', body: JSON.stringify(body) },
+        );
+    },
+    /**
+     * P0-04 显式解除冻结。
+     *
+     * 解冻只解除「不得写入」的门禁：旧排队任务被作废，**不会自动恢复**；
+     * 重新上线必须由显式动作触发（更高发布版本的发布意图）。
+     */
+    releaseTakedownFreeze(freezeId: string, body: { reason: string; confirmed: true }) {
+        return json<{ freeze: { id: string; state: string; restorationRequired: boolean } }>(
+            `/api/resource-publication/takedown-freezes/${encodeURIComponent(freezeId)}/release`,
+            { method: 'POST', body: JSON.stringify(body) },
+        );
+    },
     resolveReconciliationBlock(blockId: string, resolution: string) {
         return json<ReconciliationBlockItem>(`/api/resource-publication/reconciliation-blocks/${encodeURIComponent(blockId)}/resolve`, {
             method: 'POST', body: JSON.stringify({ resolution }),

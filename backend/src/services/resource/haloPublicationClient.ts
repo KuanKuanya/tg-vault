@@ -257,6 +257,15 @@ function textOf(value: unknown, field: string): string {
 export interface HaloPublicationClientOptions {
     origin: string;
     readToken: () => string;
+    /**
+     * 站点平台令牌（PAT）读取函数，可选。
+     *
+     * Halo 的 `/apis/**` 受平台鉴权保护：只带服务凭据（`X-Resource-Download-Import-Token`）
+     * 的请求会被鉴权层 302 重定向到登录页，永远到不了插件端点。
+     * 因此站点启用平台鉴权时必须同时带平台令牌；未配置时不发送该头，
+     * 但重定向会被识别为 `AUTH_REQUIRED` 并显式失败，不得静默当作普通失败。
+     */
+    readPlatformToken?: () => string;
     timeoutMs?: number;
     allowLoopbackHttp?: boolean;
     maxResponseBytes?: number;
@@ -477,12 +486,22 @@ export function parseCapabilities(value: unknown): HaloPublicationCapabilities {
             typeof item === 'string' && OPERATIONS.includes(item as HaloPublicationOperation))
         : [];
     const flag = (key: string): boolean => value[key] === true;
+    /**
+     * 人工下架保护能力在两端存在两种拼写：
+     * - `supportsManualUnpublishedProtection`：本仓库契约文档与内部模型用词；
+     * - `supportsManualUnpublishProtection`：Halo 插件侧 `PublicationProtocol.CapabilitiesResponse` 用词。
+     *
+     * 两者语义相同。缺一即判 false 会让能力闸门把「已具备该能力」的站点永久挡在自动写入之外，
+     * 因此这里同时接受两种拼写，不对远端拼写作单向假设。
+     */
+    const manualUnpublishProtection =
+        flag('supportsManualUnpublishedProtection') || flag('supportsManualUnpublishProtection');
     return {
         protocolVersion,
         siteKey: typeof value.siteKey === 'string' ? value.siteKey : '',
         operations,
         supportsConditionalUpdate: flag('supportsConditionalUpdate'),
-        supportsManualUnpublishedProtection: flag('supportsManualUnpublishedProtection'),
+        supportsManualUnpublishedProtection: manualUnpublishProtection,
         supportsDownloadDisable: flag('supportsDownloadDisable'),
         supportsReadback: flag('supportsReadback'),
         supportsSourceRemoval: flag('supportsSourceRemoval'),
@@ -699,6 +718,27 @@ export function createHaloPublicationClient(options: HaloPublicationClientOption
         return token;
     }
 
+    /**
+     * 读取站点平台令牌（PAT）。
+     *
+     * 未配置读取函数时返回 null（不发送 `Authorization` 头）；
+     * 配置了但取不到值时按不可用失败：缺证据不能当好证据，
+     * 静默不带头只会让请求被 302 到登录页，表现为「远端没反应」。
+     */
+    function readPlatformToken(): string | null {
+        if (typeof options.readPlatformToken !== 'function') return null;
+        let token: string;
+        try {
+            token = options.readPlatformToken();
+        } catch {
+            throw new HaloPublicationClientError('HALO_TOKEN_UNAVAILABLE', 'TOKEN_UNAVAILABLE', 0, 'temporary', true);
+        }
+        if (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token)) {
+            throw new HaloPublicationClientError('HALO_INVALID_CONFIGURATION', 'INVALID_CONFIGURATION', 0, 'rejected');
+        }
+        return token;
+    }
+
     async function readBoundedJson(response: Response): Promise<unknown> {
         const invalid = new HaloPublicationClientError('HALO_INVALID_RESPONSE', 'INVALID_RESPONSE', response.status, 'unknown');
         const contentType = response.headers.get('content-type') ?? '';
@@ -732,10 +772,12 @@ export function createHaloPublicationClient(options: HaloPublicationClientOption
         init: { body?: unknown; headers?: Record<string, string> } = {},
     ): Promise<{ status: number; json: unknown }> {
         const token = readToken();
+        const platformToken = readPlatformToken();
         const signal = AbortSignal.timeout(timeoutMs);
         const headers: Record<string, string> = {
             Accept: 'application/json',
             'X-Resource-Download-Import-Token': token,
+            ...(platformToken ? { Authorization: `Bearer ${platformToken}` } : {}),
             ...(init.headers ?? {}),
         };
         let body: string | undefined;
@@ -759,6 +801,13 @@ export function createHaloPublicationClient(options: HaloPublicationClientOption
         }
         if (response.status >= 300 && response.status < 400) {
             await response.body?.cancel().catch(() => undefined);
+            // Halo 鉴权层把未认证请求重定向到登录页：这不是「远端拒绝写入」，
+            // 而是「请求没带上平台身份」。必须单独报错，否则会被当成明确未受理而终止意图，
+            // 现场只看到事件失败却查不到根因。
+            const location = response.headers.get('location') ?? '';
+            if (/login|authentication_required/i.test(location)) {
+                throw new HaloPublicationClientError('HALO_AUTH_REQUIRED', 'AUTH_REQUIRED', response.status, 'rejected');
+            }
             throw new HaloPublicationClientError('HALO_REDIRECT_REFUSED', 'REDIRECT_REFUSED', response.status, 'rejected');
         }
         if (response.status < 200 || response.status >= 300) {

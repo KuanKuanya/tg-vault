@@ -75,6 +75,8 @@ export const resourceImages = {
     reviewed: '已更新审核状态：{{state}}',
 
     analysesTitle: '识别结果',
+    startAnalysis: '发起分析',
+    analysisEnqueued: '已入队分析任务。模型在服务端执行，完成后这里会出现识别结果。',
     analysesHint: '识别结果只是建议：采纳需要人工逐条确认，采纳只影响当前这条使用关系。',
     analysesEmpty: '该使用关系还没有识别结果。',
     analysisModel: '模型',

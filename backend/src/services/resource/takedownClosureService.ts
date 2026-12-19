@@ -196,10 +196,16 @@ export interface TakedownClosureItem {
         skipped: number;
         pending: number;
     }>;
-    /** 当前有效冻结状态；null 表示当前没有有效冻结。 */
+    /** 该范围当前的有效冻结状态；null 表示当前没有有效冻结（按范围关联，P0-01）。 */
     freezeState: string | null;
     freezeId: string | null;
     frozenAt: string | null;
+    /** 本工单自己的有效冻结记录；null 表示本工单名下没有有效冻结。 */
+    ownFreezeState: string | null;
+    ownFreezeId: string | null;
+    ownFrozenAt: string | null;
+    /** 同一范围仍有效的投诉工单数（含本工单；已终结工单不计入）。 */
+    activeComplaintCount: number;
     /** 受理 → 冻结时长（分钟）。 */
     minutesToFreeze: number | null;
     /** 受理 → 下架时长（分钟）。 */
@@ -211,6 +217,10 @@ export interface TakedownClosureDetail {
     request: TakedownRequestView;
     actions: TakedownAction[];
     freezeRecords: FreezeRecord[];
+    /** 该范围当前的有效冻结（同一范围可有多条有效冻结，每条归属自己的工单）。 */
+    scopeFreeze: FreezeRecord | null;
+    /** 同一范围仍有效的投诉工单数（含本工单；已终结工单不计入）。 */
+    activeComplaintCount: number;
     metrics: TakedownMetricsView | null;
 }
 
@@ -1191,6 +1201,42 @@ interface FreezeOutcome {
     bindingIds: string[];
 }
 
+/**
+ * 查找本次冻结可复用的有效冻结行。
+ *
+ * - **工单归属的冻结**：同一工单在同一范围内至多一条有效冻结行，重复核实幂等复用；
+ * - **独立冻结（无工单）**：优先复用无工单归属的冻结行，其次复用该范围已有的任意
+ *   有效冻结行（保持「同一范围重复冻结幂等返回原记录」的既有语义）。
+ *
+ * 注意：**不同工单不再复用同一行**。同一范围可以同时存在多条有效冻结，每条各自归属
+ * 自己的工单——驳回其中一条投诉不得连带解除其它投诉仍然依赖的冻结事实（P0-01）。
+ */
+async function findReusableFreeze(
+    client: PoolClient,
+    input: { scopeType: TakedownScopeType; scopeId: string; takedownRequestId: string | null },
+): Promise<FreezeRow | undefined> {
+    if (input.takedownRequestId) {
+        const owned = await client.query<FreezeRow>(
+            `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+             WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen' AND takedown_request_id = $3
+             FOR UPDATE`,
+            [input.scopeType, input.scopeId, input.takedownRequestId]);
+        return owned.rows[0];
+    }
+    const standalone = await client.query<FreezeRow>(
+        `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen' AND takedown_request_id IS NULL
+         FOR UPDATE`,
+        [input.scopeType, input.scopeId]);
+    if (standalone.rows[0]) return standalone.rows[0];
+    const any = await client.query<FreezeRow>(
+        `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen'
+         ORDER BY frozen_at DESC LIMIT 1 FOR UPDATE`,
+        [input.scopeType, input.scopeId]);
+    return any.rows[0];
+}
+
 async function applyFreeze(
     client: PoolClient,
     input: {
@@ -1202,11 +1248,7 @@ async function applyFreeze(
         actor: string;
     },
 ): Promise<FreezeOutcome> {
-    const existing = await client.query<FreezeRow>(
-        `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
-         WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen' FOR UPDATE`,
-        [input.scopeType, input.scopeId]);
-    const current = existing.rows[0];
+    const current = await findReusableFreeze(client, input);
 
     const scope = await resolveScope(client, input.scopeType, input.scopeId);
     const bindings = await loadBindings(client, scope.bindingIds);
@@ -1342,8 +1384,11 @@ export interface FreezeScopeInput {
 /**
  * 独立冻结（无工单时也可冻结）。
  *
- * 规则与工单核实一致：同一范围同时只允许一条有效冻结，重复冻结幂等返回原记录；
+ * 规则与工单核实一致：同一范围已有有效冻结时幂等返回原记录（不重复冻结）；
  * 相关发布绑定同步进入 `frozen`。
+ *
+ * 注意：投诉工单各自的冻结行互不复用——同一范围可以同时存在多条有效冻结，
+ * 每条归属自己的工单（P0-01）。
  */
 export async function freezeScope(
     input: FreezeScopeInput,
@@ -1377,7 +1422,7 @@ export async function freezeScope(
  * 1. 工单不存在 → 404 `TAKEDOWN_NOT_FOUND`；已终结 → 409 `TAKEDOWN_NOT_OPEN`；
  * 2. 冻结范围内对象，工单置 `frozen`；
  * 3. 相关发布绑定同步 `frozen`（冻结优先于任何自动发布、重新分享或 AI 处理）；
- * 4. 写冻结记录（同一范围已有有效冻结时幂等返回原记录）；
+ * 4. 写冻结记录（同一工单已有有效冻结时幂等返回原记录；不同工单各自一条冻结行）；
  * 5. 更新闭环指标（受理 → 冻结时长）；
  * 6. 写审计。
  */
@@ -1609,6 +1654,10 @@ async function releaseFreezeInTx(
          WHERE id = $1 RETURNING ${FREEZE_COLUMNS}`,
         [recordId, context.actor, reason]);
 
+    // P0-04 显式恢复协议：解冻时作废该范围内的旧排队任务。
+    // 解冻不等于自动恢复——冻结期间（或冻结前）排队的任务不得在解冻后续跑。
+    const invalidated = await invalidateQueuedWorkForScope(client, scope);
+
     await appendAudit(client, {
         entityType: 'resource_freeze_record',
         entityId: recordId,
@@ -1623,11 +1672,125 @@ async function releaseFreezeInTx(
             releasedAt: toIso(updated.rows[0].released_at),
             restoredBindings: restored,
             restorationRequired: updated.rows[0].restoration_required,
+            invalidatedQueuedWork: invalidated,
         },
         reason,
     });
 
     return toFreezeRecord(updated.rows[0]);
+}
+
+/**
+ * P0-04：作废冻结范围内的旧排队任务。
+ *
+ * 解冻只解除「不得写入」的门禁，**不恢复**冻结前排队的任务：
+ * - Halo 发布事件（`resource_halo_publish_outbox`）→ `dead`（终态，不可再领取）；
+ * - 分发目标（`resource_distribution_targets`）→ `FAILED_FINAL`（终态，不自动续跑）；
+ * - 对应的转存任务（`transfer_tasks`）→ `failed`；
+ * - AI 任务（`resource_ai_jobs`）→ `superseded`（不再排队模型调用）。
+ *
+ * 重新上线必须由显式动作触发：更高 `publish_revision` 的发布意图（见 `assertRestorable`）。
+ */
+async function invalidateQueuedWorkForScope(
+    client: PoolClient,
+    scope: ScopeContext,
+): Promise<{ publishEvents: number; distributionTargets: number; transferTasks: number; aiJobs: number }> {
+    const candidateIds = scope.candidateIds ?? [];
+    const bindingIds = scope.bindingIds ?? [];
+    const summary = { publishEvents: 0, distributionTargets: 0, transferTasks: 0, aiJobs: 0 };
+    if (!candidateIds.length && !bindingIds.length) return summary;
+
+    // 1) Halo 发布事件：终态作废（解冻后不得被领取）。
+    const outbox = await client.query(
+        `UPDATE resource_halo_publish_outbox
+            SET state = 'dead', lease_token = NULL, lease_expires_at = NULL,
+                last_error_code = 'FROZEN_SUPERSEDED',
+                last_error = 'Frozen content was released; explicit re-publish required',
+                updated_at = now()
+          WHERE state IN ('pending', 'failed', 'processing')
+            AND (candidate_id = ANY($1::uuid[]) OR binding_id = ANY($2::uuid[]))`,
+        [candidateIds, bindingIds]);
+    summary.publishEvents = outbox.rowCount ?? 0;
+
+    if (candidateIds.length) {
+        // 2) 分发目标与其转存任务：终态作废（解冻后不得自动续跑分发）。
+        const tasks = await client.query<{ id: string }>(
+            `SELECT target.transfer_task_id AS id
+               FROM resource_distribution_targets target
+               JOIN resource_distribution_plans plan ON plan.id = target.plan_id
+              WHERE plan.candidate_id = ANY($1::uuid[])
+                AND target.state IN ('WAITING', 'FAILED_RETRYABLE')`, [candidateIds]);
+        if (tasks.rows.length) {
+            const transfer = await client.query(
+                `UPDATE transfer_tasks
+                    SET status = 'failed', error = 'Frozen content was released; explicit re-plan required',
+                        retryable = false, lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+                  WHERE source_type = 'resource_distribution' AND id = ANY($1::text[])`,
+                [tasks.rows.map(row => row.id)]);
+            summary.transferTasks = transfer.rowCount ?? 0;
+        }
+        const targets = await client.query(
+            `UPDATE resource_distribution_targets
+                SET state = 'FAILED_FINAL', stage = COALESCE(stage, 'TRANSFERRING'),
+                    last_error_code = 'FROZEN_SUPERSEDED',
+                    last_error = 'Frozen content was released; explicit re-plan required', updated_at = now()
+              WHERE state IN ('WAITING', 'FAILED_RETRYABLE')
+                AND plan_id IN (SELECT id FROM resource_distribution_plans WHERE candidate_id = ANY($1::uuid[]))`,
+            [candidateIds]);
+        summary.distributionTargets = targets.rowCount ?? 0;
+
+        // 3) AI 任务：不再排队模型调用（解冻后不得自动续跑）。
+        // 表尚未落地（早期迁移集）时跳过：没有 AI 任务表就没有可作废的 AI 任务。
+        const aiTable = await client.query<{ reg: string | null }>(
+            "SELECT to_regclass('public.resource_ai_jobs') AS reg");
+        if (aiTable.rows[0]?.reg) {
+            const aiJobs = await client.query(
+                `UPDATE resource_ai_jobs
+                    SET status = 'superseded', error_code = 'FROZEN_SUPERSEDED',
+                        error_detail = 'Frozen content was released; explicit re-run required', updated_at = now()
+                  WHERE status IN ('queued', 'running') AND target_type = 'candidate'
+                    AND target_id = ANY($1::uuid[])`, [candidateIds]);
+            summary.aiJobs = aiJobs.rowCount ?? 0;
+        }
+    }
+    return summary;
+}
+
+/**
+ * P0-04 恢复协议台账读取：按冻结范围读权威事实（`resource_freeze_records`）。
+ *
+ * - `frozen`：该范围仍有 `state = 'frozen'` 的行 → 不得发起新的对外写入；
+ * - `restorationRequired`：曾被冻结且已显式解除（`restoration_required = true`）
+ *   → 重新上线必须由更高 `publish_revision` 的显式发布动作完成。
+ *
+ * 不采信客户端自报的凭据：只以台账为准；读库失败直接抛出（没有证据不是好证据）。
+ */
+export interface RestorationRequirement {
+    /** 该范围仍有生效中的冻结。 */
+    frozen: boolean;
+    /** 该范围曾被冻结且已显式解除，重新上线需要显式动作与更高发布版本。 */
+    restorationRequired: boolean;
+    /** 生效中的冻结行数。 */
+    frozenCount: number;
+    /** 已解除的冻结行数。 */
+    releasedCount: number;
+}
+
+export async function readRestorationRequirement(
+    db: TakedownDb,
+    scopes: ReadonlyArray<{ scopeType: string; scopeId: string }>,
+): Promise<RestorationRequirement> {
+    const usable = scopes.filter(scope => scope && scope.scopeType && scope.scopeId);
+    if (!usable.length) return { frozen: false, restorationRequired: false, frozenCount: 0, releasedCount: 0 };
+    const result = await db.query<{ state: string; restoration_required: boolean }>(
+        `SELECT record.state, record.restoration_required
+           FROM resource_freeze_records record
+          WHERE (record.scope_type::text, record.scope_id::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
+        [usable.map(scope => scope.scopeType), usable.map(scope => scope.scopeId)]);
+    const frozenCount = result.rows.filter(row => row.state === 'frozen').length;
+    const releasedCount = result.rows.filter(row => row.state === 'released').length;
+    const restorationRequired = result.rows.some(row => row.state === 'released' && row.restoration_required === true);
+    return { frozen: frozenCount > 0, restorationRequired, frozenCount, releasedCount };
 }
 
 /**
@@ -1838,6 +2001,43 @@ export async function planTakedownExecution(
 /* -------------------------------------------------------------------------- */
 
 /**
+ * 撤销分享成功后的本地投影（P0-03）。
+ *
+ * 执行器只做远端动作、不写库；投影必须落在结算事务里，与动作台账同生共死：
+ * 远端已撤销而本地仍显示可用，发布选源会把被投诉的分享再次发出去。
+ *
+ * - `share_link`：`resource_share_links.state = 'REVOKED'`、`revoked_at = now()`；
+ * - `cloud_share`：`resource_cloud_shares.state = 'removed'`（同时清租约，
+ *   否则「状态为 creating」与「租约存在」的 CHECK 会互相冲突）。
+ *
+ * 影响面只限被投诉的那一条分享：资产集、主档、发布绑定与同候选的其它分享都不动。
+ * 撤销不等于解冻：share 级冻结记录保持 frozen。
+ */
+async function applyShareRevocationProjection(
+    client: PoolClient,
+    targetType: string,
+    targetId: string,
+): Promise<boolean> {
+    if (targetType === 'share_link') {
+        const result = await client.query(
+            `UPDATE resource_share_links
+             SET state = 'REVOKED', revoked_at = now()
+             WHERE id = $1 AND state <> 'REVOKED'`,
+            [targetId]);
+        return (result.rowCount ?? 0) > 0;
+    }
+    if (targetType === 'cloud_share') {
+        const result = await client.query(
+            `UPDATE resource_cloud_shares
+             SET state = 'removed', lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+             WHERE id = $1 AND state <> 'removed'`,
+            [targetId]);
+        return (result.rowCount ?? 0) > 0;
+    }
+    return false;
+}
+
+/**
  * 执行单个下架动作（通过注入的执行器）。
  *
  * - `pending`/`failed` 才会被执行；`unknown` 必须先回读核对，不得直接重发；
@@ -1911,13 +2111,25 @@ export async function executeTakedownAction(
                      finished_at = now(), updated_at = now()
                  WHERE id = $1 RETURNING ${ACTION_COLUMNS}`,
                 [action.id, receiptRef]);
+            // P0-03：撤销分享成功后必须落本地投影。执行器只做远端动作，
+            // 写库由结算层完成，与动作台账同生共死——远端已撤销而本地仍可用，
+            // 发布选源就会把被投诉的分享再次发出去。
+            const projected = action.action_type === 'REVOKE_SHARE' && action.target_id
+                ? await applyShareRevocationProjection(tx, action.target_type, action.target_id)
+                : false;
             if (action.action_type === 'FREEZE' && action.target_id) {
                 // 冻结事实必须归属到工单：执行器冻结的记录同样要挂上工单号，
                 // 否则闭环视图看不到「已冻结」，受理→冻结时长也无从计算。
+                // 同一工单在同一范围只保留一条冻结行：已有该工单的冻结行时不再改挂。
                 await tx.query(
-                    `UPDATE ${FREEZE_TABLE} SET takedown_request_id = $3, updated_at = now()
-                     WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen'
-                       AND (takedown_request_id IS NULL OR takedown_request_id = $3)`,
+                    `UPDATE ${FREEZE_TABLE} frozen SET takedown_request_id = $3, updated_at = now()
+                     WHERE frozen.scope_type = $1 AND frozen.scope_id = $2 AND frozen.state = 'frozen'
+                       AND (frozen.takedown_request_id IS NULL OR frozen.takedown_request_id = $3)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM ${FREEZE_TABLE} owned
+                           WHERE owned.scope_type = $1 AND owned.scope_id = $2 AND owned.state = 'frozen'
+                             AND owned.takedown_request_id = $3 AND owned.id <> frozen.id
+                       )`,
                     [action.target_type, action.target_id, action.takedown_request_id]);
                 // 受理 → 冻结时长：按冻结真实发生的时间记账，不接受人工说明代替。
                 await tx.query(
@@ -1939,7 +2151,13 @@ export async function executeTakedownAction(
                 actorId: actor,
                 requestId: action.takedown_request_id,
                 before: { state: 'in_progress', attemptNo: Number(action.attempt_no) },
-                after: { state: 'succeeded', receiptRef, actionType: action.action_type, targetType: action.target_type },
+                after: {
+                    state: 'succeeded',
+                    receiptRef,
+                    actionType: action.action_type,
+                    targetType: action.target_type,
+                    ...(projected ? { projection: 'share_revoked' } : {}),
+                },
                 reason: null,
             });
             return toAction(updated.rows[0]);
@@ -2348,11 +2566,94 @@ export async function resolveTakedownEmergencyItem(
     });
 }
 
+/* -------------------------------------------------------------------------- */
+/* 多投诉冻结关系（P0-01）                                                      */
+/* -------------------------------------------------------------------------- */
+
 /**
- * 拒绝投诉工单：置为 `rejected` 并同时释放本次冻结（原因取工单说明）。
+ * 同一范围内「仍有效」的投诉工单数量（不含已终结工单与指定工单）。
+ *
+ * 「仍有效」= 工单状态不在终结态（rejected / closed / taken_down / emergency_closed），
+ * 即该投诉尚未得出结论，冻结事实必须继续有效。
+ */
+async function countActiveComplaintsInTx(
+    client: PoolClient,
+    scopeType: string,
+    scopeId: string,
+    excludeRequestId: string | null,
+): Promise<number> {
+    const result = await client.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM ${TAKEDOWN_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2
+           AND ($3::uuid IS NULL OR id <> $3)
+           AND state <> ALL($4::text[])`,
+        [scopeType, scopeId, excludeRequestId, [...TERMINAL_STATES]]);
+    return Number(result.rows[0]?.count ?? 0);
+}
+
+/**
+ * 解除该范围上「由已拒绝工单带入」的有效冻结。
+ *
+ * 只解除投诉工单自己的冻结行，且必须满足：
+ * - 归属工单已被拒绝（审计里存在 `reject_takedown_request`）并已终结（rejected / closed）；
+ * - 人工/独立冻结（`takedown_request_id IS NULL`）不得被投诉结论带走，必须显式解除；
+ * - 已下架（taken_down）与紧急关闭（emergency_closed）的工单没有拒绝审计，
+ *   其冻结事实保持有效（紧急关闭明确不解冻；已下架内容重新上线必须显式动作）。
+ */
+async function releaseRejectedScopeFreezesInTx(
+    client: PoolClient,
+    input: { scopeType: string; scopeId: string; actor: string; reason: string },
+): Promise<number> {
+    const rows = await client.query<FreezeRow>(
+        `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen' FOR UPDATE`,
+        [input.scopeType, input.scopeId]);
+    if (!rows.rows.length) return 0;
+
+    const owners = rows.rows
+        .map(row => (row.takedown_request_id ? String(row.takedown_request_id) : null))
+        .filter((value): value is string => value !== null);
+    const rejected = new Set<string>();
+    if (owners.length) {
+        const owned = await client.query<{ id: string; state: string; rejected: boolean }>(
+            `SELECT request.id, request.state,
+                    EXISTS (
+                        SELECT 1 FROM ${AUDIT_TABLE} audit
+                        WHERE audit.entity_type = 'resource_takedown_request'
+                          AND audit.entity_id = request.id
+                          AND audit.action = 'reject_takedown_request'
+                    ) AS rejected
+             FROM ${TAKEDOWN_TABLE} request WHERE request.id = ANY($1::uuid[])`,
+            [owners]);
+        for (const item of owned.rows) {
+            if (item.rejected && (item.state === 'rejected' || item.state === 'closed')) {
+                rejected.add(String(item.id));
+            }
+        }
+    }
+
+    let released = 0;
+    for (const row of rows.rows) {
+        if (!row.takedown_request_id) continue;
+        if (!rejected.has(String(row.takedown_request_id))) continue;
+        await releaseFreezeInTx(client, row.id, { actor: input.actor, reason: input.reason, confirmed: true });
+        released += 1;
+    }
+    return released;
+}
+
+/**
+ * 拒绝投诉工单：置为 `rejected`，并按「同范围仍有效投诉数」决定冻结事实的去留。
+ *
+ * 规则（P0-01）：
+ * - 同一范围可以存在多条有效冻结，每条归属自己的工单；
+ * - 驳回本工单**不得**解除其它仍有效投诉所依赖的冻结事实：
+ *   同范围还有其它未终结投诉时，只解除本工单自己的冻结行；
+ * - 最后一个有效投诉被驳回/终结后，该范围的冻结才随之解除。
  *
  * 拒绝只是运营结论，不等于资源可以自动恢复：解冻后 `restoration_required` 仍为 true。
- */export async function rejectTakedownRequest(
+ */
+export async function rejectTakedownRequest(
     requestId: string,
     db: TakedownDb,
     context: { actor?: string | null; note: string },
@@ -2369,15 +2670,47 @@ export async function resolveTakedownEmergencyItem(
             throw new TakedownClosureError('下架工单已终结，不能再次拒绝', 409, 'TAKEDOWN_NOT_OPEN');
         }
 
+        const scopeType = requireScopeType(row.scope_type);
+        const scopeId = row.scope_id;
+
+        // 同范围其它仍有效的投诉：还有其它投诉未终结时，冻结事实不得解除。
+        const remaining = await countActiveComplaintsInTx(tx, scopeType, scopeId, id);
+
+        // 本工单名下的有效冻结。
         const freezes = await tx.query<FreezeRow>(
             `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE} WHERE takedown_request_id = $1 AND state = 'frozen' FOR UPDATE`,
             [id]);
-        for (const freeze of freezes.rows) {
-            // 拒绝即显式解除本次冻结（内部确认，不重复向调用方索要确认位）。
-            await releaseFreezeInTx(tx, freeze.id, { actor, reason: note, confirmed: true });
+        // 同范围其它有效冻结（不含本工单的冻结行）：用于判断解除后该范围是否仍有冻结。
+        const others = await tx.query<FreezeRow>(
+            `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+             WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen'
+               AND takedown_request_id IS DISTINCT FROM $3 FOR UPDATE`,
+            [scopeType, scopeId, id]);
+
+        let released = 0;
+        let retained = freezes.rows.length;
+        if (remaining > 0 && !others.rows.length) {
+            // 还有其它未终结投诉，但它们尚未冻结该范围：不得解除冻结事实。
+            retained = freezes.rows.length;
+        } else {
+            // 解除本工单自己的冻结行；同范围其它有效冻结保持不变。
+            for (const freeze of freezes.rows) {
+                await releaseFreezeInTx(tx, freeze.id, { actor, reason: note, confirmed: true });
+                released += 1;
+            }
+            retained = 0;
+            if (remaining === 0) {
+                // 最后一个有效投诉被驳回：该范围上其它被驳回工单遗留的冻结行一并解除。
+                released += await releaseRejectedScopeFreezesInTx(tx, {
+                    scopeType, scopeId, actor, reason: note,
+                });
+            }
         }
 
-        const summary = { type: 'REJECT', note, actor, at: toIso(new Date()) };
+        const summary = {
+            type: 'REJECT', note, actor, at: toIso(new Date()),
+            releasedFreezes: released, retainedFreezes: retained, remainingComplaints: remaining,
+        };
         await tx.query(
             `UPDATE ${TAKEDOWN_TABLE}
              SET state = 'rejected', resolved_at = now(), updated_at = now(), actions = actions || $2::jsonb
@@ -2392,7 +2725,12 @@ export async function resolveTakedownEmergencyItem(
             actorId: actor,
             requestId: id,
             before: { state: row.state },
-            after: { state: 'rejected', releasedFreezes: freezes.rows.length },
+            after: {
+                state: 'rejected',
+                releasedFreezes: released,
+                retainedFreezes: retained,
+                remainingComplaints: remaining,
+            },
             reason: note,
         });
 
@@ -2406,6 +2744,9 @@ export async function resolveTakedownEmergencyItem(
  * 关闭投诉工单：只允许从 `taken_down`、`rejected` 或 `emergency_closed` 进入。
  *
  * 关闭只表示流程归档，不代表资源已恢复曝光；解冻与重新上线仍需显式动作。
+ *
+ * 关闭后若该范围已无仍有效的投诉，被拒绝工单带入的冻结事实随之解除；
+ * 已下架与紧急关闭的工单没有拒绝审计，其冻结事实保持有效（P0-01）。
  */
 export async function closeTakedownRequest(
     requestId: string,
@@ -2424,12 +2765,24 @@ export async function closeTakedownRequest(
             throw new TakedownClosureError('只有已下架、已拒绝或已紧急关闭的工单可以关闭', 409, 'TAKEDOWN_NOT_CLOSABLE');
         }
 
+        const scopeType = requireScopeType(row.scope_type);
+        const scopeId = row.scope_id;
+
         const summary = { type: 'CLOSE', note, actor, at: toIso(new Date()) };
         await tx.query(
             `UPDATE ${TAKEDOWN_TABLE}
              SET state = 'closed', resolved_at = now(), updated_at = now(), actions = actions || $2::jsonb
              WHERE id = $1`,
             [id, JSON.stringify([summary])]);
+
+        // 该范围已无仍有效的投诉时，被拒绝工单带入的冻结事实随之解除。
+        const remaining = await countActiveComplaintsInTx(tx, scopeType, scopeId, id);
+        let released = 0;
+        if (remaining === 0) {
+            released = await releaseRejectedScopeFreezesInTx(tx, {
+                scopeType, scopeId, actor, reason: note ?? '投诉工单已关闭，该范围已无有效投诉',
+            });
+        }
 
         await appendAudit(tx, {
             entityType: 'resource_takedown_request',
@@ -2439,7 +2792,7 @@ export async function closeTakedownRequest(
             actorId: actor,
             requestId: id,
             before: { state: row.state },
-            after: { state: 'closed' },
+            after: { state: 'closed', releasedFreezes: released, remainingComplaints: remaining },
             reason: note,
         });
 
@@ -2463,6 +2816,9 @@ export interface TakedownClosureFilters {
 
 /**
  * 工作台「投诉下架」视图：逐项处置进度、冻结状态与时长。
+ *
+ * 冻结按**范围**关联：同一范围可以同时存在多条有效冻结（每条归属自己的工单），
+ * 因此每张工单都能看到该范围当前的有效冻结，以及同范围仍有效的投诉工单数（P0-01）。
  *
  * 不返回联系方式原文、凭据、完整分享链接与提取码。
  */
@@ -2492,6 +2848,10 @@ export async function listTakedownClosure(
         freeze_id: string | null;
         freeze_state: string | null;
         freeze_frozen_at: Date | null;
+        own_freeze_id: string | null;
+        own_freeze_state: string | null;
+        own_freeze_frozen_at: Date | null;
+        active_complaint_count: number;
         action_progress: unknown;
     }>(
         `SELECT request.id, request.request_no, request.origin, request.scope_type, request.scope_id,
@@ -2499,14 +2859,25 @@ export async function listTakedownClosure(
                 request.created_at, request.updated_at, request.resolved_at,
                 metrics.minutes_to_freeze, metrics.minutes_to_takedown,
                 frozen.id AS freeze_id, frozen.state AS freeze_state, frozen.frozen_at AS freeze_frozen_at,
+                own.id AS own_freeze_id, own.state AS own_freeze_state, own.frozen_at AS own_freeze_frozen_at,
+                (
+                    SELECT count(*)::int FROM ${TAKEDOWN_TABLE} active
+                    WHERE active.scope_type = request.scope_type AND active.scope_id = request.scope_id
+                      AND active.state <> ALL($5::text[])
+                ) AS active_complaint_count,
                 progress.action_progress
          FROM ${TAKEDOWN_TABLE} request
          LEFT JOIN ${METRICS_TABLE} metrics ON metrics.takedown_request_id = request.id
          LEFT JOIN LATERAL (
              SELECT id, state, frozen_at FROM ${FREEZE_TABLE}
-             WHERE takedown_request_id = request.id AND state = 'frozen'
+             WHERE scope_type = request.scope_type AND scope_id = request.scope_id AND state = 'frozen'
              ORDER BY frozen_at DESC LIMIT 1
          ) frozen ON TRUE
+         LEFT JOIN LATERAL (
+             SELECT id, state, frozen_at FROM ${FREEZE_TABLE}
+             WHERE takedown_request_id = request.id AND state = 'frozen'
+             ORDER BY frozen_at DESC LIMIT 1
+         ) own ON TRUE
          LEFT JOIN LATERAL (
              SELECT jsonb_agg(grouped.item) AS action_progress FROM (
                  SELECT jsonb_build_object(
@@ -2525,7 +2896,7 @@ export async function listTakedownClosure(
            AND ($2::text IS NULL OR request.scope_type = $2)
          ORDER BY request.created_at DESC
          LIMIT $3 OFFSET $4`,
-        [state, scopeType, limit, offset]);
+        [state, scopeType, limit, offset, [...TERMINAL_STATES]]);
 
     return result.rows.map(row => ({
         requestId: row.id,
@@ -2546,6 +2917,10 @@ export async function listTakedownClosure(
         freezeState: row.freeze_state,
         freezeId: row.freeze_id,
         frozenAt: toIso(row.freeze_frozen_at),
+        ownFreezeState: row.own_freeze_state,
+        ownFreezeId: row.own_freeze_id,
+        ownFrozenAt: toIso(row.own_freeze_frozen_at),
+        activeComplaintCount: Number(row.active_complaint_count ?? 0),
         minutesToFreeze: row.minutes_to_freeze === null ? null : Number(row.minutes_to_freeze),
         minutesToTakedown: row.minutes_to_takedown === null ? null : Number(row.minutes_to_takedown),
     }));
@@ -2564,10 +2939,22 @@ export async function getTakedownClosure(requestId: string, db: TakedownDb): Pro
         `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE} WHERE takedown_request_id = $1 ORDER BY frozen_at DESC`, [id]);
     const metrics = await db.query<MetricsRow>(
         `SELECT ${METRICS_COLUMNS} FROM ${METRICS_TABLE} WHERE takedown_request_id = $1`, [id]);
+    const requestRow = request.rows[0];
+    const scopeFreeze = await db.query<FreezeRow>(
+        `SELECT ${FREEZE_COLUMNS} FROM ${FREEZE_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2 AND state = 'frozen'
+         ORDER BY frozen_at DESC LIMIT 1`,
+        [requestRow.scope_type, requestRow.scope_id]);
+    const active = await db.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM ${TAKEDOWN_TABLE}
+         WHERE scope_type = $1 AND scope_id = $2 AND state <> ALL($3::text[])`,
+        [requestRow.scope_type, requestRow.scope_id, [...TERMINAL_STATES]]);
     return {
-        request: toRequestView(request.rows[0]),
+        request: toRequestView(requestRow),
         actions: actions.rows.map(toAction),
         freezeRecords: freezes.rows.map(toFreezeRecord),
+        scopeFreeze: scopeFreeze.rows[0] ? toFreezeRecord(scopeFreeze.rows[0]) : null,
+        activeComplaintCount: Number(active.rows[0]?.count ?? 0),
         metrics: metrics.rows[0] ? toMetricsView(metrics.rows[0]) : null,
     };
 }

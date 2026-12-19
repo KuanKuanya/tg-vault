@@ -89,7 +89,9 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
     timeoutMs: 90000,
     concurrency: 1,
     maxInputChars: 6000,
-    maxOutputTokens: 1200,
+    // 兜底预算：思维链关闭后 enrich 的完整 Schema 输出约需 1100 token，
+    // 1200 会在长标题/多证据场景被截断，2048 留出余量。
+    maxOutputTokens: 2048,
     temperature: 0.1,
     dailyJobLimit: 200,
     maxAttempts: 3,

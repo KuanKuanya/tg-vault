@@ -40,6 +40,13 @@ export type CollectorRunMode = 'manual' | 'scheduled' | 'backfill';
 
 export interface RunSourceCollectionOptions {
     mode?: CollectorRunMode;
+    /**
+     * P1-04：历史补采的独立游标键。
+     *
+     * 给出时该次采集使用**独立**的游标行，历史批次既不读也不写正常采集游标
+     * （`streamKey='default'`），正常定时采集的起点与水位完全不受历史补采影响。
+     */
+    historicalStreamKey?: string;
     /** 单批条数上限（手动/回填必填语义：始终有上限）。 */
     limit?: number;
     /** 只演练不落库。 */
@@ -209,9 +216,11 @@ export async function runSourceCollection(
     // P1-04：时间窗在创建任务前解析，非法窗口明确失败（不静默忽略）。
     const window = parseCollectionWindow(options.windowStart, options.windowEnd);
 
+    const historicalStreamKey = options.historicalStreamKey?.trim() || null;
     const created = await createCollectionTask(db, {
         sourceId,
-        streamKey: 'default',
+        // P1-04：历史补采走独立游标键，正常采集游标（'default'）不被读写。
+        streamKey: historicalStreamKey ?? 'default',
         taskKind: mode,
         requestId: options.requestId ?? undefined,
         idempotencyKey: `source-run:${sourceId}:${mode}:${randomUUID()}`,
@@ -224,6 +233,8 @@ export async function runSourceCollection(
             actor: options.actor ?? 'system',
             windowStart: window ? window.start.toISOString() : null,
             windowEnd: window ? window.end.toISOString() : null,
+            // P1-04：历史批次只留历史观察，不提升消息头、不排实时解析任务。
+            historical: historicalStreamKey !== null,
         },
     });
 
@@ -446,19 +457,27 @@ export async function runScheduledScaleBatch(
     const dryRun = options.dryRun === true;
     const sources = await listScopeSources(db, scopeKey, Math.max(1, options.maxSources ?? 50));
 
+    // P1-04：批次键由 scope + 时间窗决定（不再带随机判别符），
+    // 同一时间窗的重复请求命中同一批次 → 重复请求不重复采集。
+    const batchKey = options.batchKey?.trim()
+        || buildScaleBatchKey(scopeKey, windowStart, windowEnd);
+    // P1-04：历史补采使用独立游标键，正常采集游标（'default'）既不被读也不被写。
+    const historicalStreamKey = `historical:${batchKey}`;
+
     if (dryRun) {
         // 演练：只跑来源，不写批次台账、不写采集产物。
         const results: ScaleBatchSourceResult[] = [];
         for (const source of sources) {
             try {
                 const run = await runSourceCollection(db, source.id, {
-                    mode: 'manual',
+                    mode: 'backfill',
                     limit: options.limit ?? Number(source.max_batch_items),
                     dryRun: true,
                     actor: options.actor ?? 'system',
                     requestId: options.requestId ?? undefined,
                     windowStart: windowStart.toISOString(),
                     windowEnd: windowEnd.toISOString(),
+                    historicalStreamKey,
                 });
                 results.push({ sourceId: source.id, ok: true, taskId: run.task.id });
             } catch (error) {
@@ -483,10 +502,7 @@ export async function runScheduledScaleBatch(
         };
     }
 
-    // P1-04：批次键由 scope + 时间窗决定（不再带随机判别符），
-    // 同一时间窗的重复请求命中同一批次 → 重复请求不重复采集。
-    const batchKey = options.batchKey?.trim()
-        || buildScaleBatchKey(scopeKey, windowStart, windowEnd);
+    // P1-04：批次键已在演练分支之前计算（同一时间窗的演练与正式运行共用同一个批次键）。
     const started = await startScaleBatch(db, {
         batchKey,
         scopeKey,
@@ -524,12 +540,13 @@ export async function runScheduledScaleBatch(
     for (const source of sources) {
         try {
             const run = await runSourceCollection(db, source.id, {
-                mode: 'manual',
+                mode: 'backfill',
                 limit: options.limit ?? Number(source.max_batch_items),
                 actor: options.actor ?? 'system',
                 requestId: options.requestId ?? undefined,
                 windowStart: windowStart.toISOString(),
                 windowEnd: windowEnd.toISOString(),
+                historicalStreamKey,
             });
             const stats = run.task.stats ?? {};
             await recordScaleBatchTask(db, batchId, {

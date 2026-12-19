@@ -18,6 +18,7 @@ import {
 } from './imageAssetService.js';
 import { ImagePreprocessError, preprocessImage, type ImagePreprocessOptions } from './imagePreprocessService.js';
 import { assertBudgetAvailable } from './costAccountingService.js';
+import { findEffectiveFreezes, type FreezeScope } from './freezeGate.js';
 import { recordStorageCost } from './costRateService.js';
 import { DEFAULT_AI_CONFIG, readAiConfig } from './aiConfigService.js';
 import { AI_PROMPT_VERSION, AI_SCHEMA_VERSION } from './aiSchemas.js';
@@ -620,6 +621,15 @@ export async function ingestImages(input: ImageIngestInput): Promise<ImageIngest
             (error as { statusCode?: number })?.statusCode ?? 409,
             code,
         );
+    }
+
+    // P0-02 冻结闸门：冻结范围内（来源 / 候选 / 发行版本）不得新增图片入库。
+    // 冻结事实来自 `resource_freeze_records`（单一真相源 `freezeGate`），读不到即不放行。
+    const freezeScopes: FreezeScope[] = [{ scopeType: 'source', scopeId: sourceId }];
+    if (candidateId) freezeScopes.push({ scopeType: 'candidate', scopeId: candidateId });
+    if (editionId) freezeScopes.push({ scopeType: 'edition', scopeId: editionId });
+    if ((await findEffectiveFreezes(input.db, freezeScopes)).length > 0) {
+        throw new CollectorError('内容已被冻结，图片入库已阻断', 409, 'FROZEN_BLOCKED');
     }
 
     const items: ImageIngestItem[] = [];

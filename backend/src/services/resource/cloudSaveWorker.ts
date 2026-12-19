@@ -16,6 +16,11 @@ import {
     reserveStorage,
     StorageGovernanceError,
 } from './storageGovernanceService.js';
+import {
+    readCandidateFreezeBlock,
+    readLegacyAccountWriteBlock,
+    readSourceWriteBlock,
+} from './writeGate.js';
 
 type Relay = { provider: Drive; account: string };
 interface Task {
@@ -41,6 +46,52 @@ function failureCode(error: unknown, fallback: string) {
 
 function reasonOf(error: unknown) {
     return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * P0-02 统一写入闸门：冻结 / 来源暂停 / 账号不可写时阻断远端写入。
+ *
+ * 判定顺序固定：冻结（候选级）→ 来源暂停（`resource_sources.enabled` + automation gate）→
+ * 账号可写性。任一命中即返回稳定错误码，调用方据此把任务放回等待态——
+ * **远端调用次数为零**（闸门落在 `drive.save()` / `target.upload!()` 之前）。
+ *
+ * legacy 网盘账号登记在 `system_settings['resource_cloud_account_*']`，与 `storage_accounts`
+ * 是两套账号体系：判定时优先在 `storage_accounts` 里按同 provider + 同 label 找账号，
+ * 找不到才按设置里的 status 判定（只有 `connected` 才可写）。
+ */
+async function readCloudSaveWriteBlock(client: PoolClient, task: Task): Promise<string | null> {
+    const candidateId = task.payload.candidateId;
+    if (!candidateId) return null;
+    const frozen = await readCandidateFreezeBlock(client, candidateId);
+    if (frozen) return frozen;
+    const source = await client.query<{ source_id: string | null }>(
+        'SELECT source_id FROM resource_candidates WHERE id = $1', [candidateId]);
+    const sourceId = source.rows[0]?.source_id ? String(source.rows[0].source_id) : null;
+    if (sourceId) {
+        const paused = await readSourceWriteBlock(client, sourceId);
+        if (paused) return paused;
+    }
+    const accounts = task.payload.relay
+        ? [{ provider: task.payload.relay.provider, label: task.payload.relay.account },
+            { provider: task.target_provider, label: task.payload.account }]
+        : [{ provider: task.target_provider, label: task.payload.account }];
+    for (const account of accounts) {
+        const blocked = await readLegacyAccountWriteBlock(client, account);
+        if (blocked) return blocked;
+    }
+    return null;
+}
+
+/**
+ * 写入被闸门阻断：任务回到等待态并写稳定错误码。
+ *
+ * 不写成终态失败：闸门阻断只应等待（账号恢复 / 来源恢复 / 解冻后自动继续）。
+ */
+async function blockCloudSaveWrite(client: PoolClient, task: Task, code: string) {
+    await client.query(`UPDATE transfer_tasks SET status='pending', stage='waiting', error=$3, retryable=true,
+        lease_token=NULL, lease_expires_at=NULL, updated_at=now()
+        WHERE source_type='resource_cloud_save' AND id=$1 AND lease_token=$2`,
+    [task.id, task.lease_token, code]);
 }
 
 async function execute(client: PoolClient, task: Task, drives: Drives, expire?: (provider: Drive) => Promise<void>) {
@@ -74,6 +125,13 @@ async function execute(client: PoolClient, task: Task, drives: Drives, expire?: 
     if (payload.relay) return executeRelay(client, task, drives, expire, finish);
     let proof = payload.proof;
     if (!checking) {
+        // P0-02：写入闸门。冻结 / 来源暂停 / 账号不可写时任务回到等待态，
+        // 远端调用次数为零（`drive.save()` 根本不会发生）。
+        const blocked = await readCloudSaveWriteBlock(client, task);
+        if (blocked) {
+            await blockCloudSaveWrite(client, task, blocked);
+            return;
+        }
         const { rows: [candidate] } = await client.query(`SELECT normalized_data->'sources' AS sources FROM resource_candidates c
             WHERE c.id=$1 AND c.status NOT IN ('rejected','duplicate') AND ($2::uuid IS NULL OR EXISTS (
                 SELECT 1 FROM resource_cloud_save_rules rule JOIN resource_sources source ON source.id=rule.source_id
@@ -127,6 +185,13 @@ async function executeRelay(client: PoolClient, task: Task, drives: Drives, expi
             return false;
         });
         return verified ? finish('completed') : finish('unknown', 'verify');
+    }
+    // P0-02：写入闸门。冻结 / 来源暂停 / 账号不可写时任务回到等待态，
+    // 远端调用次数为零（`source.save()` / `target.upload!()` 都不会发生）。
+    const blocked = await readCloudSaveWriteBlock(client, task);
+    if (blocked) {
+        await blockCloudSaveWrite(client, task, blocked);
+        return;
     }
     const source = drives[relay.provider];
     if (!source || source.label !== relay.account) return finish('failed', 'source_account');

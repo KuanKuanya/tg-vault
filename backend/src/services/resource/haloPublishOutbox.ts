@@ -11,6 +11,7 @@ import {
     FreezeBlockedError,
     resolveCandidateFreezeScopes,
 } from './freezeGate.js';
+import { readSourceWriteBlock } from './writeGate.js';
 
 type Db = Pick<Pool, 'connect' | 'query'>;
 const outboxStates = ['pending', 'processing', 'succeeded', 'failed', 'dead', 'superseded'] as const;
@@ -125,6 +126,13 @@ export function publishedCoverUrl(raw: string | null, env: NodeJS.ProcessEnv = p
     return /^https:\/\//i.test(value) ? value : null;
 }
 
+/**
+ * 取候选当前的发布快照（内容 + 来源）。
+ *
+ * P0-03：已撤销的来源不得进入快照——
+ * - 分发分享链接：`eligibleDistributionTargets` 只取「最新一条未撤销」的链接；
+ * - 自有分享：`state = 'ready'` 且排除 `removed`（撤销投影）与 `revoked`（预留枚举）。
+ */
 async function currentSnapshot(client: PoolClient, candidateId: string) {
     const { rows } = await client.query(
         `SELECT c.title, c.description, c.resource_type, c.category, c.tags,
@@ -141,7 +149,9 @@ async function currentSnapshot(client: PoolClient, candidateId: string) {
                    'extractionCode', extraction_code, 'revision', share_revision::text, 'healthStatus', 'READY'
                ) ORDER BY provider, id)
                FROM resource_cloud_shares
-               WHERE candidate_id = c.id AND state = 'ready' AND share_url IS NOT NULL) AS cloud_shares
+               WHERE candidate_id = c.id AND state = 'ready'
+                 AND state NOT IN ('removed', 'revoked')
+                 AND share_url IS NOT NULL) AS cloud_shares
         FROM resource_candidates c
         ${currentAssetJoins}
         WHERE c.id = $1 AND c.status = 'approved'`, [candidateId],
@@ -226,8 +236,19 @@ export async function createHaloPublishEvent(input: unknown, db: Db = pool): Pro
             `UPDATE resource_halo_publish_outbox SET state = 'superseded', updated_at = now()
              WHERE candidate_id = $1 AND id <> $2 AND state IN ('pending', 'failed')`, [candidateId, event.id],
         );
-        return event.state === 'superseded' ? requeue(client, event.id) : event;
+        return event.state === 'superseded' ? requeue(client, event.id) : recoverSupersededEvent(client, event);
     });
+}
+
+/**
+ * P0-04 显式恢复协议：被冻结作废的事件（终态 `dead` + `FROZEN_SUPERSEDED`）
+ * 在运营**显式重新发起发布**时重新入队。
+ *
+ * 解冻本身不会触发这里——解冻只作废旧任务；重新上线必须由本次显式调用触发。
+ */
+async function recoverSupersededEvent(client: PoolClient, event: HaloPublishEvent): Promise<HaloPublishEvent> {
+    if (event.state !== 'dead' || event.last_error_code !== 'FROZEN_SUPERSEDED') return event;
+    return requeue(client, event.id);
 }
 
 async function requeue(client: PoolClient, id: string) {
@@ -282,6 +303,14 @@ export async function claimHaloPublishEvent(db: Db = pool, leaseDurationMs = 60_
                 OR (event.state = 'processing' AND event.lease_expires_at <= now()))
              AND event.protocol_version = 1
              AND NOT ${candidateFrozenPredicate('event', 'candidate_id')}
+             AND (candidate.source_id IS NULL OR EXISTS (
+                    SELECT 1 FROM resource_sources s WHERE s.id = candidate.source_id AND s.enabled))
+             AND NOT EXISTS (
+                    SELECT 1 FROM resource_automation_gate_heads head
+                    JOIN resource_automation_gate_events gate
+                      ON gate.scope_key = head.scope_key AND gate.gate_version = head.gate_version
+                    WHERE head.scope_key = ANY(ARRAY['global', 'site:default', 'source:' || candidate.source_id::text])
+                      AND gate.mode = 'paused')
              AND NOT EXISTS (SELECT 1 FROM resource_halo_publish_outbox active
                  WHERE active.candidate_id = event.candidate_id AND active.state = 'processing' AND active.lease_expires_at > now())
              ORDER BY event.available_at, event.created_at, event.id
@@ -343,6 +372,19 @@ async function settleFailure(event: ClaimedHaloPublish, error: unknown, options:
 }
 
 /**
+ * P0-02 来源暂停闸门：候选所属来源被停用或 automation gate 暂停时阻断下发。
+ *
+ * 候选没有来源（source_id 为空）时不阻断：没有来源就没有可暂停的来源。
+ */
+async function readHaloSourceWriteBlock(db: Db, candidateId: string): Promise<string | null> {
+    const result = await db.query<{ source_id: string | null }>(
+        'SELECT source_id FROM resource_candidates WHERE id = $1', [candidateId]);
+    const sourceId = result.rows[0]?.source_id ? String(result.rows[0].source_id) : null;
+    if (!sourceId) return null;
+    return readSourceWriteBlock(db, sourceId);
+}
+
+/**
  * 下发一个**已领取**的发布事件。
  *
  * 单独成一个函数是为了让「领取之后、发送之前」这道冻结闸门可以被独立验证：
@@ -364,6 +406,14 @@ export async function sendClaimedHaloPublishEvent(
         await settleFailure(event, { code: 'FROZEN_BLOCKED', retryable: false },
             { db, retryBaseMs: options.retryBaseMs ?? 1_000, maxAttempts: options.maxAttempts ?? 8 });
         return 'dead';
+    }
+    // P0-02：来源暂停（来源停用 / automation gate 暂停）时同样不得下发。
+    // 暂停是临时状态：事件退回等待态而不是终态失败，来源恢复后可继续。
+    const sourceBlock = await readHaloSourceWriteBlock(db, event.candidateId);
+    if (sourceBlock) {
+        await settleFailure(event, { code: sourceBlock, retryable: true },
+            { db, retryBaseMs: options.retryBaseMs ?? 1_000, maxAttempts: options.maxAttempts ?? 8 });
+        return 'retrying';
     }
     let result: HaloPublishResult;
     try {

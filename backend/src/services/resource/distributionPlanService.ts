@@ -6,6 +6,7 @@ import type { PanErrorCode } from '../pan/panErrors.js';
 import type { PanProviderName, TransferMode } from '../pan/panProvider.js';
 import { maxDistributionFiles, readDistributionFiles, type CancellationCode, type DistributionAssetSet } from './distributionEligibility.js';
 import { distributionAccountGateOf } from './distributionAccountGate.js';
+import { assertAccountWritable } from './storageAccountQuotaService.js';
 import { assertNotFrozen, FreezeBlockedError, resolveCandidateFreezeScopes } from './freezeGate.js';
 import { assertBrandedValidationPassed } from './brandedValidationGate.js';
 import type { DistributionTarget } from './distributionStateMachine.js';
@@ -219,6 +220,16 @@ async function assertTargetAccounts(client: pg.PoolClient, targets: NormalizedTa
         if (gate.code) {
             throw new DistributionPlanError(gate.detail ?? 'storage account cannot accept new distribution writes',
                 409, gate.code);
+        }
+        // P0-02：配额不足（容量上限 / 当日转存上限用尽）同样不得建计划。
+        // 判定事实来自 `storageAccountQuotaService`（单一真相源），读不到即不放行。
+        try {
+            await assertAccountWritable(client, target.storageAccountId);
+        } catch (error) {
+            const code = (error as { code?: string })?.code;
+            const message = error instanceof Error ? error.message : 'storage account quota is exhausted';
+            throw new DistributionPlanError(message, code === 'ACCOUNT_NOT_FOUND' ? 404 : 409,
+                code ?? 'ACCOUNT_QUOTA_EXHAUSTED');
         }
     }
     const counts = new Map<string, number>();

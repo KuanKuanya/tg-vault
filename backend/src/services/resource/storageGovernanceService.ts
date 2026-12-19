@@ -1210,7 +1210,18 @@ export async function reserveStorage(
          FROM ${RESERVATION_TABLE} WHERE idempotency_key = $1`,
         [idempotencyKey],
     );
-    if (existing.rows[0]) return mapReservation(existing.rows[0]);
+    // P1-01：同一幂等键只允许占用一行。
+    // - 仍是有效预留 → 直接复用，不重复占用；
+    // - 已提交 → 直接复用（这次执行的重复调用）；
+    // - 已释放或已过期 → 重新激活**同一行**（不新建行），否则反复调度会让有效预留单调增长。
+    let reactivation: ReservationRow | null = null;
+    if (existing.rows[0]) {
+        const existingReservation = mapReservation(existing.rows[0]);
+        const expired = Date.parse(existingReservation.expiresAt) <= Date.now();
+        if (existingReservation.state === 'committed') return existingReservation;
+        if (existingReservation.state === 'reserved' && !expired) return existingReservation;
+        reactivation = existing.rows[0];
+    }
 
     const config = await getStorageConfig(volumeKey, db);
     if (!config.enabled) {
@@ -1261,6 +1272,20 @@ export async function reserveStorage(
         : new Date(Date.now() + DEFAULT_RESERVATION_TTL_MS).toISOString();
     if (Number.isNaN(Date.parse(expiresAt))) {
         throw new StorageGovernanceError('预留到期时间无效', 400, 'INVALID_REQUEST');
+    }
+
+    if (reactivation) {
+        const reactivated = await db.query<ReservationRow>(
+            `UPDATE ${RESERVATION_TABLE}
+             SET estimated_input_bytes = $2, estimated_output_bytes = $3, reserved_bytes = $4,
+                 state = 'reserved', expires_at = $5, released_at = NULL, reason = NULL,
+                 updated_at = clock_timestamp()
+             WHERE id = $1
+             RETURNING id, volume_key, owner_type, owner_id, estimated_input_bytes, estimated_output_bytes,
+                reserved_bytes, state, idempotency_key, expires_at, released_at, reason, created_at, updated_at`,
+            [reactivation.id, estimatedInputBytes, estimatedOutputBytes, required, expiresAt],
+        );
+        return mapReservation(reactivated.rows[0]);
     }
 
     const inserted = await db.query<ReservationRow>(

@@ -178,6 +178,36 @@ test('能力响应解析：缺失的能力一律按不支持处理', () => {
     assert.throws(() => parseCapabilities('nope'), { code: 'INVALID_RESPONSE', kind: 'unknown' });
 });
 
+test('能力响应解析：人工下架保护能力兼容插件侧拼写，两种拼写都不得被漏读', () => {
+    // 插件侧 PublicationProtocol.CapabilitiesResponse 的字段名是 supportsManualUnpublishProtection，
+    // 本仓库用 supportsManualUnpublishedProtection；漏读任一拼写都会把具备该能力的站点
+    // 永久挡在自动写入之外（能力闸门给出 MANUAL_UNPUBLISHED_PROTECTION_UNSUPPORTED）。
+    const pluginSpelling = parseCapabilities({
+        protocolVersion: 1,
+        siteKey: 'default',
+        operations: ['PUBLISH'],
+        supportsConditionalUpdate: true,
+        supportsManualUnpublishProtection: true,
+        supportsDownloadDisable: true,
+        supportsReadback: true,
+        supportsSourceRemoval: true,
+    });
+    assert.equal(pluginSpelling.supportsManualUnpublishedProtection, true);
+    assert.equal(evaluateCapabilities(pluginSpelling, 'PUBLISH').allowed, true);
+
+    const vaultSpelling = parseCapabilities({
+        protocolVersion: 1,
+        siteKey: 'default',
+        operations: ['PUBLISH'],
+        supportsManualUnpublishedProtection: true,
+    });
+    assert.equal(vaultSpelling.supportsManualUnpublishedProtection, true);
+
+    // 两种拼写都缺失时仍然按不支持处理：缺证据不能当好证据。
+    const missing = parseCapabilities({ protocolVersion: 1, siteKey: 'default', operations: ['PUBLISH'] });
+    assert.equal(missing.supportsManualUnpublishedProtection, false);
+});
+
 /* -------------------------------------------------------------------------- */
 /* 错误分类                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -281,6 +311,55 @@ test('提交命令使用冻结的幂等键、请求号与凭据头，并解析�
     assert.equal(response.steps[0].status, 'done');
     assert.equal(response.remoteVersion, 'rv-32');
     assert.equal(response.downloadEnabled, true);
+});
+
+test('站点平台令牌随请求一起下发：Halo 的 /apis 受平台鉴权保护，只带服务凭据会被 302 到登录页', async () => {
+    const calls: { headers: Record<string, string> }[] = [];
+    const client = createHaloPublicationClient({
+        origin: 'https://halo.example.invalid',
+        readToken: () => TOKEN,
+        readPlatformToken: () => 'halo-platform-pat',
+        fetchImpl: (async (_url: string | URL, init: RequestInit) => {
+            calls.push({ headers: init.headers as Record<string, string> });
+            return jsonResponse({
+                protocolVersion: 1,
+                siteKey: 'default',
+                operations: ['PUBLISH'],
+                supportsConditionalUpdate: true,
+                supportsManualUnpublishProtection: true,
+                supportsDownloadDisable: true,
+                supportsReadback: true,
+                supportsSourceRemoval: true,
+            });
+        }) as unknown as typeof fetch,
+    });
+
+    const capabilities = await client.getCapabilities();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].headers['X-Resource-Download-Import-Token'], TOKEN);
+    assert.equal(calls[0].headers.Authorization, 'Bearer halo-platform-pat');
+    assert.equal(capabilities.supportsManualUnpublishedProtection, true);
+});
+
+test('未配置平台令牌时不发送 Authorization 头，且登录重定向被识别为鉴权缺失而不是普通拒绝', async () => {
+    const calls: { headers: Record<string, string> }[] = [];
+    const client = createHaloPublicationClient({
+        origin: 'https://halo.example.invalid',
+        readToken: () => TOKEN,
+        fetchImpl: (async (_url: string | URL, init: RequestInit) => {
+            calls.push({ headers: init.headers as Record<string, string> });
+            return new Response('', { status: 302, headers: { Location: '/login?authentication_required' } });
+        }) as unknown as typeof fetch,
+    });
+
+    await assert.rejects(client.getCapabilities(), (error: unknown) => {
+        assert.ok(error instanceof HaloPublicationClientError);
+        assert.equal(error.code, 'AUTH_REQUIRED');
+        assert.equal(error.statusCode, 302);
+        return true;
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].headers.Authorization, undefined);
 });
 
 test('409 冲突保留原因并标记为冲突，4xx 明确未受理不得重发', async () => {

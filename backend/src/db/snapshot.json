@@ -1,6 +1,6 @@
 {
   "baselineChecksum": "9e7cc7ee2f07f9563d0bb8bdcfdd54719c0b9c203bf9023fd2c88ff1d15235c1",
-  "schemaChecksum": "6086abed2c34b2f08ead67f001eaef705106b98d2d940eec7e1cecbcf1e3336e",
+  "schemaChecksum": "bc6e6b1f88ee97601c30bfb6bc1e401fcf62161b142e4e253d434ebe0ea324c9",
   "migrations": [
     {
       "version": "2026082901",
@@ -336,6 +336,11 @@
       "version": "2026121625",
       "name": "p1_ai_job_lease",
       "checksum": "d57e408d6d3c4a78a006b0ec981fa040151fa6f65e18034dc7e35a5b2a7bb3f0"
+    },
+    {
+      "version": "2026121626",
+      "name": "multi_complaint_freeze_scope",
+      "checksum": "1d35289f97ae06742147d4d00c45d14eb61b2d3a45663248638f495542e8de40"
     }
   ]
 }

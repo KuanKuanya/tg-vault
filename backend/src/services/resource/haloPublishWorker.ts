@@ -26,12 +26,15 @@ export function configuredHaloPublisher(env: NodeJS.ProcessEnv): HaloPublisher |
 export function createBindingPublicationClient(options: {
     origin: string;
     readToken: () => string;
+    /** 站点平台令牌（PAT）；Halo 的 `/apis/**` 受平台鉴权保护，缺少平台身份会被 302 到登录页。 */
+    readPlatformToken?: () => string;
     allowLoopbackHttp?: boolean;
 }): HaloPublicationClient | null {
     try {
         return createHaloPublicationClient({
             origin: options.origin,
             readToken: options.readToken,
+            ...(options.readPlatformToken ? { readPlatformToken: options.readPlatformToken } : {}),
             allowLoopbackHttp: options.allowLoopbackHttp === true,
         });
     } catch {
@@ -42,9 +45,13 @@ export function createBindingPublicationClient(options: {
 /** 按环境变量创建发布绑定协议客户端；未启用发布或配置缺失时返回 null。 */
 export function configuredBindingPublicationClient(env: NodeJS.ProcessEnv): HaloPublicationClient | null {
     if (env.HALO_PUBLISH_ENABLED !== 'true') return null;
-    const { HALO_ORIGIN: origin, HALO_IMPORT_TOKEN: token } = env;
+    const { HALO_ORIGIN: origin, HALO_IMPORT_TOKEN: token, HALO_PLATFORM_TOKEN: platformToken } = env;
     if (!origin || !token || !/^[\x21-\x7e]+$/.test(token)) return null;
-    return createBindingPublicationClient({ origin, readToken: () => token });
+    return createBindingPublicationClient({
+        origin,
+        readToken: () => token,
+        ...(platformToken && /^[\x21-\x7e]+$/.test(platformToken) ? { readPlatformToken: () => platformToken } : {}),
+    });
 }
 
 /**
@@ -62,6 +69,7 @@ export async function resolveBindingPublicationClient(db: Pool = pool): Promise<
                 origin: config.origin,
                 allowLoopbackHttp: isLocalHaloOrigin(config.origin),
                 readToken: () => config.importToken,
+                readPlatformToken: () => config.platformToken,
             });
         }
     } catch {

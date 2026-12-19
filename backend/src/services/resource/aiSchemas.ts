@@ -19,8 +19,12 @@ import { findForbiddenContent, normalizeForEvidence, type AiForbiddenKind, type 
  * 解析失败、超时、证据不足一律拒绝，绝不当作「默认通过」。
  */
 
-/** 提示词版本（变更必须使推理缓存键失效）。 */
-export const AI_PROMPT_VERSION = 'ai-prompt-v1';
+/**
+ * 提示词版本（变更必须使推理缓存键失效）。
+ *
+ * 唯一来源在 aiPrompts：这里只做转发，避免两处版本号各改各的、缓存键与提示词对不上。
+ */
+export { AI_PROMPT_VERSION } from './aiPrompts.js';
 /** 输出 Schema 版本（变更必须使推理缓存键失效）。 */
 export const AI_SCHEMA_VERSION = 'ai-schema-v1';
 
@@ -454,14 +458,27 @@ export interface AiValidationOptions {
     imageTaxonomy?: readonly string[];
 }
 
+/**
+ * 证据比对前的规范化：全角标点折半角 + 去掉提示词里的行号前缀（`L<数字>:`）。
+ *
+ * 模型经常把提示词里的 `L1: ` 行号标签一起抄进 quote，或把半角冒号写成全角；
+ * 这两类都属于**呈现方式差异**而不是编造，去掉后仍要求 quote 是该行的连续原文片段，
+ * 因此不削弱「结论必须落在原文上」这条底线。
+ */
+export function normalizeEvidenceText(text: string): string {
+    return normalizeForEvidence(text)
+        .replace(/[！-～]/g, char => String.fromCharCode(char.charCodeAt(0) - 0xfee0))
+        .replace(/^l\d+:/, '');
+}
+
 /** 证据是否有效：行号存在且 quote 与该行规范化后匹配。 */
 export function isEvidenceValid(evidence: AiEvidence, input: AiInput): boolean {
     if (!Number.isInteger(evidence.line) || evidence.line < 1 || evidence.line > input.lines.length) return false;
     const line = input.lines[evidence.line - 1];
     if (typeof line !== 'string') return false;
-    const quote = normalizeForEvidence(evidence.quote);
+    const quote = normalizeEvidenceText(evidence.quote);
     if (!quote) return false;
-    return normalizeForEvidence(line).includes(quote);
+    return normalizeEvidenceText(line).includes(quote);
 }
 
 /** 校验一组证据；返回失败数量。 */
@@ -472,10 +489,10 @@ function countEvidenceFailures(evidence: AiEvidence[], input: AiInput): number {
 
 /** 文本中是否出现某个事实（例如年份）。 */
 function sourceContainsFact(input: AiInput, fact: string, evidence: AiEvidence[]): boolean {
-    const needle = normalizeForEvidence(fact);
+    const needle = normalizeEvidenceText(fact);
     if (!needle) return false;
-    if (input.lines.some(line => normalizeForEvidence(line).includes(needle))) return true;
-    return evidence.some(item => normalizeForEvidence(item.quote).includes(needle));
+    if (input.lines.some(line => normalizeEvidenceText(line).includes(needle))) return true;
+    return evidence.some(item => normalizeEvidenceText(item.quote).includes(needle));
 }
 
 function rejectForbidden(
@@ -515,6 +532,8 @@ export function validateAiOutput(
 
     const rejected: AiRejectedField[] = [];
     let evidenceFailures = 0;
+    /** 证据不合格的字段名：用于把「哪一条结论没落地」回传给模型做修复重试。 */
+    const evidenceFailureFields: string[] = [];
     const maxEvidenceFailures = Math.max(1, options.maxEvidenceFailures ?? 1);
     const maxTags = Math.max(1, options.maxTags ?? 10);
     const output = parsed.data as Record<string, unknown>;
@@ -537,6 +556,7 @@ export function validateAiOutput(
             const failures = countEvidenceFailures(value.evidence, input);
             if (failures) {
                 evidenceFailures += failures;
+                evidenceFailureFields.push(field);
                 continue;
             }
         }
@@ -546,7 +566,9 @@ export function validateAiOutput(
                 data.resourceType.confidence = 0;
                 data.resourceType.evidence = [];
             } else {
-                evidenceFailures += countEvidenceFailures(data.resourceType.evidence, input);
+                const failures = countEvidenceFailures(data.resourceType.evidence, input);
+                evidenceFailures += failures;
+                if (failures) evidenceFailureFields.push('resourceType');
             }
         }
         if (data.releaseYear.value !== null) {
@@ -561,7 +583,9 @@ export function validateAiOutput(
                 data.releaseYear.confidence = 0;
                 data.releaseYear.evidence = [];
             } else {
-                evidenceFailures += countEvidenceFailures(data.releaseYear.evidence, input);
+                const failures = countEvidenceFailures(data.releaseYear.evidence, input);
+                evidenceFailures += failures;
+                if (failures) evidenceFailureFields.push('releaseYear');
             }
         }
         if (options.allowedCategories && options.allowedCategories.length
@@ -588,6 +612,7 @@ export function validateAiOutput(
             const failures = countEvidenceFailures(tag.evidence, input);
             if (failures) {
                 evidenceFailures += failures;
+                evidenceFailureFields.push(`tags:${tag.value}`);
                 continue;
             }
             seenTags.add(key);
@@ -600,12 +625,15 @@ export function validateAiOutput(
                 flag.evidence = [];
                 continue;
             }
-            evidenceFailures += flag.evidence.filter(item => !isEvidenceValid(item, input)).length;
+            const failures = flag.evidence.filter(item => !isEvidenceValid(item, input)).length;
+            evidenceFailures += failures;
+            if (failures) evidenceFailureFields.push(`flags:${flag.type}`);
         }
         if (evidenceFailures >= maxEvidenceFailures) {
             throw new AiValidationError('AI_EVIDENCE_MISMATCH', '模型输出缺少可核对的原文证据，整条拒绝', 422, {
                 task,
                 evidenceFailures,
+                fields: evidenceFailureFields.slice(0, 8),
             });
         }
         return { task, output: data as unknown as Record<string, unknown>, rejected, evidenceFailures, abstain: data.abstain };
@@ -644,12 +672,15 @@ export function validateAiOutput(
                 flag.evidence = [];
                 continue;
             }
-            evidenceFailures += flag.evidence.filter(item => !isEvidenceValid(item, input)).length;
+            const failures = flag.evidence.filter(item => !isEvidenceValid(item, input)).length;
+            evidenceFailures += failures;
+            if (failures) evidenceFailureFields.push(`flags:${flag.type}`);
         }
         if (evidenceFailures >= maxEvidenceFailures) {
             throw new AiValidationError('AI_EVIDENCE_MISMATCH', '模型输出缺少可核对的原文证据，整条拒绝', 422, {
                 task,
                 evidenceFailures,
+                fields: evidenceFailureFields.slice(0, 8),
             });
         }
         return { task, output: data as unknown as Record<string, unknown>, rejected, evidenceFailures, abstain: data.abstain };
@@ -658,11 +689,14 @@ export function validateAiOutput(
     if (task === 'dedup_compare') {
         const data = output as z.infer<typeof dedupCompareOutputSchema>;
         if (data.sameWork.value !== null) {
-            evidenceFailures += countEvidenceFailures(data.sameWork.evidence, input);
+            const failures = countEvidenceFailures(data.sameWork.evidence, input);
+            evidenceFailures += failures;
+            if (failures) evidenceFailureFields.push('sameWork');
             if (evidenceFailures >= maxEvidenceFailures) {
                 throw new AiValidationError('AI_EVIDENCE_MISMATCH', '模型输出缺少可核对的原文证据，整条拒绝', 422, {
                     task,
                     evidenceFailures,
+                    fields: evidenceFailureFields.slice(0, 8),
                 });
             }
         }

@@ -37,6 +37,7 @@ import {
     listTakedownEmergencyItems,
     planTakedownExecution,
     rejectTakedownRequest,
+    releaseFreeze,
     resolveTakedownEmergencyItem,
     TakedownClosureError,
     verifyTakedownRequest,
@@ -211,17 +212,56 @@ router.get('/bindings/:bindingId', async (req: Request, res: Response) => {
     } catch (error) { sendError(res, error); }
 });
 
+/**
+ * 读取远端绑定当前的并发状态（远端版本令牌 + 人工锁代次）。
+ *
+ * 发布契约 §2.2：命令摘要覆盖「期望令牌」，插件侧也要求 `expectedRemoteVersion` 必填且与远端当前值完全一致。
+ * 因此创建意图时必须先回读远端当前令牌：只在意图里带一个猜测的令牌，
+ * 下发时必然被判定为远端版本不一致，人工却查不到原因。
+ *
+ * 未配置发布绑定客户端时返回 null（该站点的自动写入路径本就不存在）；
+ * 配置了客户端但回读失败时明确失败，不静默回落成「不带令牌」。
+ */
+async function readRemoteConcurrencyState(bindingId: string): Promise<{
+    remoteVersion: string | null;
+    manualLockVersion: string | null;
+}> {
+    const client = await resolveBindingPublicationClient(pool);
+    if (!client) return { remoteVersion: null, manualLockVersion: null };
+    let view;
+    try {
+        view = await client.getBinding(bindingId);
+    } catch (error) {
+        // 远端错误消息只带稳定错误码，不回显远端正文或凭据；详细原因只进服务端日志。
+        console.error('读取 Halo 绑定并发状态失败，发布意图未创建');
+        throw new PublicationConsoleError(
+            '无法读取 Halo 站点的绑定状态，发布意图未创建',
+            502,
+            'PUBLISH_INTENT_REMOTE_STATE_UNAVAILABLE',
+        );
+    }
+    return {
+        remoteVersion: view.remoteVersion ?? null,
+        manualLockVersion: view.manualLockVersion ?? null,
+    };
+}
+
 router.post('/bindings/:bindingId/intents', async (req: Request, res: Response) => {
     try {
         const body = pickBody<Record<string, unknown>>(req.body, INTENT_FIELDS);
         const state = await getBindingState(pool, req.params.bindingId);
+        const explicitRemoteVersion = optionalString(body.expectedRemoteVersion, 'expectedRemoteVersion') ?? null;
+        const explicitLockVersion = body.manualLockVersion === undefined || body.manualLockVersion === null
+            ? null
+            : String(body.manualLockVersion);
+        const remote = await readRemoteConcurrencyState(req.params.bindingId);
         const receipt = await submitPublishIntent(pool, {
             siteKey: state.binding.siteKey,
             bindingId: req.params.bindingId,
             operation: String(body.operation ?? '') as never,
             expectedPublishRevision: (body.expectedPublishRevision as string | number | undefined) ?? null,
-            expectedRemoteVersion: optionalString(body.expectedRemoteVersion, 'expectedRemoteVersion') ?? null,
-            manualLockVersion: (body.manualLockVersion as string | number | undefined) ?? null,
+            expectedRemoteVersion: explicitRemoteVersion ?? remote.remoteVersion,
+            manualLockVersion: explicitLockVersion ?? remote.manualLockVersion,
             idempotencyKey: optionalString(body.idempotencyKey, 'idempotencyKey') ?? null,
             requestId: optionalString(body.requestId, 'requestId') ?? null,
             actor: actorOf(req),
@@ -479,6 +519,33 @@ router.post('/takedown-requests/:requestId/emergency-close', async (req: Request
             confirmed: true,
         });
         res.json({ request: result.request, outstanding: result.outstanding });
+    } catch (error) { sendError(res, error); }
+});
+
+/**
+ * 显式解除冻结（P0-04 显式恢复协议）。
+ *
+ * 解冻只是解除「不得写入」的门禁：
+ * - 冻结期间（旧）排队的任务会被作废（终态），**不会自动恢复**；
+ * - 重新上线必须由显式动作触发：旧协议重新入队、新协议提交更高发布版本的发布意图
+ *   （发布层按权威台账校验 `FREEZE_NOT_RELEASED`）。
+ *
+ * 必须显式确认并填写原因。
+ */
+router.post('/takedown-freezes/:freezeId/release', async (req: Request, res: Response) => {
+    try {
+        const body = pickBody<Record<string, unknown>>(req.body, ['reason', 'confirmed', 'requestId']);
+        const reason = optionalString(body.reason, 'reason');
+        if (!reason) throw new PublicationConsoleError('必须填写解除冻结原因', 400, 'INVALID_REQUEST');
+        if (body.confirmed !== true) {
+            throw new PublicationConsoleError('解除冻结必须显式确认', 409, 'FREEZE_RELEASE_NOT_CONFIRMED');
+        }
+        const freeze = await releaseFreeze(req.params.freezeId, pool, {
+            actor: actorOf(req),
+            reason,
+            confirmed: true,
+        });
+        res.json({ freeze });
     } catch (error) { sendError(res, error); }
 });
 

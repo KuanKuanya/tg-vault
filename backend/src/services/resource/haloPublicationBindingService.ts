@@ -3,6 +3,12 @@ import type { Pool, PoolClient } from 'pg';
 import { transaction } from '../../db/transaction.js';
 import type { ReconciliationVerificationContext, ReconciliationVerifier } from './reconciliationVerification.js';
 import { assertBrandedValidationPassed } from './brandedValidationGate.js';
+import { resolveBindingFreezeScopes } from './freezeGate.js';
+import {
+    assertRestorable,
+    readRestorationRequirement,
+    TakedownClosureError,
+} from './takedownClosureService.js';
 
 /**
  * M2 Halo 发布绑定服务：发布绑定、单调发布版本、载荷摘要、字段锁、人工下架保护、
@@ -1270,6 +1276,45 @@ async function detectIntentRetry(tx: PoolClient, input: DetectIntentRetryInput):
 }
 
 /**
+ * P0-04 显式恢复协议（发布层）：曾被冻结的绑定必须先显式解冻，
+ * 且重新上线必须使用严格更高的发布版本。
+ *
+ * - 仍有生效中的冻结 → 409 `FREEZE_NOT_RELEASED`（冻结期间不得发起新的对外写入）；
+ * - 曾被冻结且已显式解除 → 走 `assertRestorable` 资格判定：
+ *   解冻时旧排队任务已被作废（终态），不会自动续跑，必须由本次显式意图重新发布，
+ *   且发布版本必须高于当前水位；
+ * - 安全处置（撤回 / 隐藏来源 / 关闭下载）只收缩曝光，不受冻结与恢复协议限制。
+ *
+ * 判定只以权威台账（`resource_freeze_records`）为准，不采信客户端自报的凭据。
+ */
+async function assertRestorableForBinding(
+    tx: PoolClient,
+    bindingId: string,
+    currentPublishRevision: string,
+    nextPublishRevision: string,
+    operation: string,
+): Promise<void> {
+    if (SAFETY_OPERATIONS.has(operation)) return;
+    const requirement = await readRestorationRequirement(tx, await resolveBindingFreezeScopes(tx, bindingId));
+    if (requirement.frozen) {
+        throw new HaloPublicationServiceError('该绑定仍有生效中的冻结，不得发布', 409, 'FREEZE_NOT_RELEASED');
+    }
+    if (!requirement.restorationRequired) return;
+    try {
+        assertRestorable({
+            released: true,
+            currentPublishRevision,
+            nextPublishRevision,
+        });
+    } catch (error) {
+        if (error instanceof TakedownClosureError) {
+            throw new HaloPublicationServiceError(error.message, error.statusCode ?? 409, error.code);
+        }
+        throw error;
+    }
+}
+
+/**
  * 提交发布意图（发布契约 §2.1 本地事务）：
  * 校验意图 → 分配发布版本 → 写入不可变操作快照与完整目标入口集合 → 写 Outbox →
  * 写步骤台账 → 追加审计 → 返回业务收据。整笔提交或回滚。
@@ -1397,6 +1442,10 @@ export async function submitPublishIntent(
             const allocated = await allocateRevisionInTx(tx, bindingId, binding.publishRevision, null);
             publishRevision = allocated.publishRevision;
         }
+
+        // P0-04 显式恢复协议：曾被冻结的绑定必须先显式解冻，且重新上线必须用更高发布版本。
+        // 判定只以权威台账（`resource_freeze_records`）为准，不采信客户端自报的凭据。
+        await assertRestorableForBinding(tx, bindingId, binding.publishRevision, publishRevision, operation);
 
         const payload = buildPublishPayload({ ...baseInput, publishRevision });
         const payloadDigest = computePayloadDigest(payload);

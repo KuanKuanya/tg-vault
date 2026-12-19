@@ -880,6 +880,8 @@ async function executeClaimedTask(
             requestId: claimed.requestId,
             requestedBy: 'collection-scheduler',
             reason: '采集任务收件',
+            // P1-04：历史补采（独立流键）只留历史观察，不提升消息头、不排实时解析任务。
+            requireComparableOrder: claimed.params?.historical === true,
         });
         // 收件事务已提交，此处再做图片入库（事务外）。
         const images = await ingestCollectedImages(db, claimed, items);

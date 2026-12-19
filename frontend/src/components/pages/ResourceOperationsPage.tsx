@@ -21,6 +21,7 @@ import resourceApi, {
     type StoragePressure,
     type TakedownClosureItem,
     type TakedownEmergencyItem,
+    type TakedownRequestItem,
 } from '../../services/resourceApi';
 import { CloudDriveAccount } from './CloudDriveAccount';
 import './ResourceOperationsPage.css';
@@ -143,6 +144,14 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
     /** P1-06 收据处置：凭收据键回查进度。 */
     const [receiptKey, setReceiptKey] = useState('');
     const [receiptDetail, setReceiptDetail] = useState<ActionReceiptItem | null>(null);
+    /** P1-05 投诉工单：登记与四步推进（核实 / 执行 / 驳回 / 关闭）。 */
+    const [takedownRequests, setTakedownRequests] = useState<TakedownRequestItem[]>([]);
+    const [complaintScopeType, setComplaintScopeType] = useState('candidate');
+    const [complaintScopeId, setComplaintScopeId] = useState('');
+    const [complaintOrigin, setComplaintOrigin] = useState('rights_holder');
+    const [complaintReasonCode, setComplaintReasonCode] = useState('');
+    const [takedownNoteRequestId, setTakedownNoteRequestId] = useState<string | null>(null);
+    const [takedownNote, setTakedownNote] = useState('');
     const copy = (key: string, options?: Record<string, unknown>) => t(`resourceAutomation.operations.${key}`, options);
     const pub = (key: string, options?: Record<string, unknown>) => t(`resourceAutomation.publication.${key}`, options);
     const maint = (key: string, options?: Record<string, unknown>) => t(`resourceAutomation.maintenance.${key}`, options);
@@ -176,6 +185,8 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
                 resourceApi.listActionReceipts(signal),
                 // P0-03：紧急关闭后仍待对账的远端写入（独立读取，失败不影响其它模块）。
                 resourceApi.listTakedownEmergencyItems(signal),
+                // P1-05：投诉工单列表（登记与四步推进的入口，失败不影响其它模块）。
+                resourceApi.listTakedownRequests(signal),
             ]),
         ]);
         if (signal.aborted) return;
@@ -204,7 +215,7 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
             setPublication({ bindings: [], blocks: [], operations: [], failed: ['bindings', 'blocks', 'operations'] });
         }
         if (results[6].status === 'fulfilled') {
-            const [overview, incidents, shareHealth, storage, lifecycle, takedownClosure, metricSnapshots, actionReceipts, emergencyItems] = results[6].value;
+            const [overview, incidents, shareHealth, storage, lifecycle, takedownClosure, metricSnapshots, actionReceipts, emergencyItems, takedownRequests] = results[6].value;
             const moduleFailed: string[] = [];
             if (overview.status === 'rejected') moduleFailed.push('metrics');
             if (incidents.status === 'rejected') moduleFailed.push('incidents');
@@ -215,6 +226,8 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
             if (metricSnapshots.status === 'rejected') moduleFailed.push('metricSnapshots');
             if (actionReceipts.status === 'rejected') moduleFailed.push('actionReceipts');
             if (emergencyItems.status === 'rejected') moduleFailed.push('emergencyItems');
+            if (takedownRequests.status === 'rejected') moduleFailed.push('takedownRequests');
+            setTakedownRequests(takedownRequests.status === 'fulfilled' ? takedownRequests.value : []);
             setMaintenance({
                 overview: overview.status === 'fulfilled' ? overview.value : null,
                 incidents: incidents.status === 'fulfilled' ? incidents.value : [],
@@ -355,6 +368,62 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
             setActionError(actionErrorText(error, maint('actionFailed')));
         }
     }, [maint]);
+
+    /**
+     * P1-05 投诉登记：同一范围 + 同一原因重复投诉由服务端幂等返回既有工单。
+     */
+    const createComplaint = useCallback(async () => {
+        const scopeId = complaintScopeId.trim();
+        const origin = complaintOrigin.trim();
+        const reasonCode = complaintReasonCode.trim();
+        if (!scopeId || !origin || !reasonCode) {
+            setActionError(maint('takedownCreateRequired'));
+            return;
+        }
+        setActionError(null);
+        try {
+            await resourceApi.createTakedownRequest({
+                scopeType: complaintScopeType,
+                scopeId,
+                origin,
+                reasonCode,
+            });
+            setComplaintScopeId('');
+            setComplaintOrigin('rights_holder');
+            setComplaintReasonCode('');
+            setRefreshKey(value => value + 1);
+        } catch (error) {
+            setActionError(actionErrorText(error, maint('actionFailed')));
+        }
+    }, [complaintOrigin, complaintReasonCode, complaintScopeId, complaintScopeType, maint]);
+
+    /**
+     * P1-05 投诉四步推进：核实（核实即冻结）→ 执行下架 → 驳回 / 关闭。
+     *
+     * 服务端是唯一权威：失败时透传后端文案，不在前端臆造结论。
+     */
+    const advanceComplaint = useCallback(async (
+        requestId: string,
+        step: 'verify' | 'execute' | 'reject' | 'close',
+    ) => {
+        const note = takedownNote.trim();
+        if ((step === 'reject' || step === 'close') && !note) {
+            setActionError(maint('takedownNoteRequired'));
+            return;
+        }
+        setActionError(null);
+        try {
+            if (step === 'verify') await resourceApi.verifyTakedownRequest(requestId, { note: note || null });
+            else if (step === 'execute') await resourceApi.executeTakedownRequest(requestId);
+            else if (step === 'reject') await resourceApi.rejectTakedownRequest(requestId, { note });
+            else await resourceApi.closeTakedownRequest(requestId, { note: note || null });
+            setTakedownNoteRequestId(null);
+            setTakedownNote('');
+            setRefreshKey(value => value + 1);
+        } catch (error) {
+            setActionError(actionErrorText(error, maint('actionFailed')));
+        }
+    }, [maint, takedownNote]);
 
     /**
      * 恢复写入：高水位只暂停新的写入，降回安全线以下后必须人工确认。
@@ -577,6 +646,83 @@ export function ResourceOperationsPage({ onNavigate }: Props) {
             </div>}
 
             {actionError && <div className="op-notice op-notice--danger" role="alert">{actionError}</div>}
+
+            {actionError && <div className="op-notice op-notice--danger" role="alert">{actionError}</div>}
+
+            {/*
+              P1-05 投诉工单工作台：登记投诉 + 四步推进（核实 / 执行 / 驳回 / 关闭）。
+              工单列表独立读取，失败不影响其它模块；失败原因透传后端文案。
+            */}
+            <div className="op-binding-list">
+                <h3>{maint('takedownRequestsTitle')}</h3>
+                <p className="op-hint">{maint('takedownRequestsIntro')}</p>
+                <div className="op-resolve-form">
+                    <label htmlFor="complaint-scope-type">{maint('takedownScopeTypeLabel')}</label>
+                    <select id="complaint-scope-type" value={complaintScopeType} onChange={event => setComplaintScopeType(event.target.value)}>
+                        <option value="candidate">candidate</option>
+                        <option value="master">master</option>
+                        <option value="edition">edition</option>
+                        <option value="share">share</option>
+                        <option value="source">source</option>
+                        <option value="publication">publication</option>
+                    </select>
+                    <label htmlFor="complaint-scope-id">{maint('takedownScopeIdLabel')}</label>
+                    <input id="complaint-scope-id" value={complaintScopeId} onChange={event => setComplaintScopeId(event.target.value)} placeholder={maint('takedownScopeIdPlaceholder')} />
+                    <label htmlFor="complaint-origin">{maint('takedownOriginLabel')}</label>
+                    {/*
+                      P1-05：投诉来源必须与后端枚举一致（rights_holder / operator / platform），
+                      此前是自由文本框，页面填任何值都会被后端拒绝（INVALID_INPUT），
+                      登记表实际无法完成。改为枚举下拉，后端口径只有这一份。
+                    */}
+                    <select id="complaint-origin" value={complaintOrigin} onChange={event => setComplaintOrigin(event.target.value)}>
+                        <option value="rights_holder">{maint('takedownOriginRightsHolder')}</option>
+                        <option value="operator">{maint('takedownOriginOperator')}</option>
+                        <option value="platform">{maint('takedownOriginPlatform')}</option>
+                    </select>
+                    <label htmlFor="complaint-reason">{maint('takedownReasonCodeLabel')}</label>
+                    <input id="complaint-reason" value={complaintReasonCode} onChange={event => setComplaintReasonCode(event.target.value)} placeholder={maint('takedownReasonCodePlaceholder')} />
+                    <div className="op-actions">
+                        <Button size="sm" onClick={() => void createComplaint()}>{maint('takedownCreate')}</Button>
+                    </div>
+                </div>
+                {takedownRequests.length === 0
+                    ? <p className="op-meta">{maint('takedownRequestsEmpty')}</p>
+                    : <ul className="op-compact-list">
+                        {takedownRequests.map(item => <li key={item.id}>
+                            <strong>{item.requestNo}</strong>
+                            <span className="op-meta">{maint('takedownStateLabel', { state: item.state })}</span>
+                            <span className="op-meta">{maint('takedownClosureMeta', {
+                                scope: `${item.scopeType}:${item.scopeId}`,
+                                reason: item.reasonCode,
+                                state: item.origin,
+                            })}</span>
+                            {takedownNoteRequestId === item.id
+                                ? <div className="op-resolve-form">
+                                    <label htmlFor={`takedown-note-${item.id}`}>{maint('takedownNoteLabel')}</label>
+                                    <input id={`takedown-note-${item.id}`} value={takedownNote} onChange={event => setTakedownNote(event.target.value)} placeholder={maint('takedownNotePlaceholder')} />
+                                    <div className="op-actions">
+                                        <Button size="sm" onClick={() => void advanceComplaint(item.id, 'reject')}>{maint('takedownReject')}</Button>
+                                        <Button size="sm" variant="outline" onClick={() => void advanceComplaint(item.id, 'close')}>{maint('takedownClose')}</Button>
+                                        <Button size="sm" variant="outline" onClick={() => { setTakedownNoteRequestId(null); setTakedownNote(''); }}>{pub('cancel')}</Button>
+                                    </div>
+                                </div>
+                                : <div className="op-actions">
+                                    {item.state === 'open' && <Button size="sm" variant="outline" onClick={() => void advanceComplaint(item.id, 'verify')}>{maint('takedownVerify')}</Button>}
+                                    {item.state === 'frozen' && <Button size="sm" variant="outline" onClick={() => void advanceComplaint(item.id, 'execute')}>{maint('takedownExecute')}</Button>}
+                                    {['open', 'verified', 'frozen', 'takedown_in_progress'].includes(item.state)
+                                        && <Button size="sm" variant="outline" onClick={() => { setTakedownNoteRequestId(item.id); setTakedownNote(''); }}>{maint('takedownReject')}</Button>}
+                                    {/*
+                                      P1-05：关闭按钮的可见状态必须与后端状态机一致。
+                                      后端只允许 taken_down / rejected / emergency_closed 进入关闭；
+                                      此前前端写的是 takedown_complete（后端不存在该状态），
+                                      导致「执行下架」成功后页面永远不给「关闭工单」按钮。
+                                    */}
+                                    {['taken_down', 'rejected', 'emergency_closed'].includes(item.state)
+                                        && <Button size="sm" variant="outline" onClick={() => { setTakedownNoteRequestId(item.id); setTakedownNote(''); }}>{maint('takedownClose')}</Button>}
+                                </div>}
+                        </li>)}
+                    </ul>}
+            </div>
 
             {maintenance && maintenance.lifecycle.length > 0 && <div className="op-binding-list">
                 <h3>{maint('lifecycleTitle')}</h3>

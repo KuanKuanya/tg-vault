@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiActionError } from '../../services/apiActionError';
+import { aiApi } from '../../services/resourceAiApi';
 import {
     resourceImagesApi,
     type GalleryManifest,
@@ -250,8 +251,28 @@ export function ResourceImagesPage() {
         }
     }, [copy, errorCopy, revokeReason]);
 
-    const adoptAnalysis = useCallback(async (analysis: ImageAnalysis, usageId: string) => {
+    /**
+     * P1-03：发起图片视觉分析。
+     *
+     * 页面只负责发起（入队 AI 任务）；真实模型调用、结果回写与采纳都在服务端完成。
+     * 服务端拒绝时原样透传后端文案，不在前端臆造结论。
+     */
+    const startAnalysis = useCallback(async (usage: ImageUsage) => {
         setActionError(null);
+        setNotice(null);
+        setBusy(true);
+        try {
+            await aiApi.enqueueTask({ targetType: 'image_usage', targetId: usage.id, task: 'image_analyze' });
+            setNotice(copy('analysisEnqueued'));
+            setRefreshKey(value => value + 1);
+        } catch (cause) {
+            setActionError(describe(cause, copy('actionFailed'), errorCopy));
+        } finally {
+            setBusy(false);
+        }
+    }, [copy, errorCopy]);
+
+    const adoptAnalysis = useCallback(async (analysis: ImageAnalysis, usageId: string) => {        setActionError(null);
         setNotice(null);
         setBusy(true);
         try {
@@ -545,6 +566,12 @@ export function ResourceImagesPage() {
 
                 <h3>{copy('analysesTitle')}</h3>
                 <p className="op-help">{copy('analysesHint')}</p>
+                <div className="op-actions">
+                    <Button size="sm" variant="outline" disabled={busy}
+                        onClick={() => void startAnalysis(detail.usage)}>
+                        <Play className="h-4 w-4" />{copy('startAnalysis')}
+                    </Button>
+                </div>
                 {!detail.analyses.length ? <p className="op-help">{copy('analysesEmpty')}</p> : detail.analyses.map(analysis => <article className="resource-images-item" key={analysis.id}>
                     <div>
                         <strong>{analysis.model ?? copy('unknown')}</strong>
