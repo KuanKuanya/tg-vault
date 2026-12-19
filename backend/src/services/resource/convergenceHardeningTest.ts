@@ -198,6 +198,30 @@ test('对账核验：水位落后且远端命令仍在处理中时证据不足',
     assert.equal(check.reasonCode, 'REMOTE_STILL_PENDING');
 });
 
+test('对账核验：远端明确没有该版本收据时判定未应用，不得因 404 永久保留阻塞', async () => {
+    const check = await verifyHaloReconciliationBlock(fakeClient({
+        getBinding: async () => bindingView({ appliedRevision: '2' }),
+        getCommand: async () => {
+            throw Object.assign(new Error('发布命令收据不存在'), { statusCode: 404 });
+        },
+    }), context);
+    assert.equal(check.conclusive, true, '远端明确没有收据是确定的未受理证据');
+    assert.equal(check.applied, false);
+    assert.equal(check.reasonCode, 'REMOTE_COMMAND_NOT_ACCEPTED');
+});
+
+test('对账核验：命令视图读不出来（网络或服务端错误）仍然证据不足', async () => {
+    const check = await verifyHaloReconciliationBlock(fakeClient({
+        getBinding: async () => bindingView({ appliedRevision: '2' }),
+        getCommand: async () => {
+            throw Object.assign(new Error('远端不可读'), { statusCode: 503 });
+        },
+    }), context);
+    assert.equal(check.conclusive, false);
+    assert.equal(check.applied, null);
+    assert.equal(check.reasonCode, 'COMMAND_VIEW_UNAVAILABLE');
+});
+
 test('对账核验：远端读取失败时证据不足，不得放行', async () => {
     const check = await verifyHaloReconciliationBlock(fakeClient({
         getBinding: async () => { throw new Error('远端不可读'); },

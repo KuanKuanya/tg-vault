@@ -112,6 +112,7 @@ function digestSatisfied(context: ReconciliationVerificationContext, remoteDiges
  *    - `applied` → 仍需三要素全部符合才确认成功；
  *    - `accepted` / `applying` → 远端仍在处理中，证据不足，保留阻塞；
  *    - `failed` / `blocked` → 远端确认未应用，可重新提交；
+ *    - 远端明确没有该版本收据（404）→ 远端从未受理，判定未应用，可重新提交；
  * 6. 任何一次回读失败 → 证据不足，保留阻塞。
  *
  * 核验器绝不接受人工说明作为依据：无法回读就一定不解除。
@@ -170,7 +171,15 @@ export async function verifyHaloReconciliationBlock(
         detail.commandStatus = commandStatus;
         detail.commandReceiptId = command.receiptId ?? null;
         detail.commandHighestAcceptedRevision = command.highestAcceptedRevision ?? null;
-    } catch {
+    } catch (error) {
+        // 远端明确没有该版本的命令收据（404）：这是「远端从未受理这条命令」的确定证据，
+        // 可以判定未应用并允许重新提交。若把 404 也当成「读不出来」，
+        // 一次从未被受理的命令会把自己的阻塞永远挡住，人工也无法解除 —— 绑定就此死锁。
+        const status = (error as { statusCode?: unknown } | null)?.statusCode;
+        if (status === 404) {
+            detail.commandReceiptMissing = true;
+            return { conclusive: true, applied: false, detail, reasonCode: 'REMOTE_COMMAND_NOT_ACCEPTED' };
+        }
         return inconclusive('COMMAND_VIEW_UNAVAILABLE', detail);
     }
 
